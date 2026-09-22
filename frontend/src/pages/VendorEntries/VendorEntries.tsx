@@ -3,11 +3,13 @@ import { Plus, Search, Download, Eye, Pencil, ChevronLeft, ChevronRight } from "
 import DashboardLayout from "../../layouts/DashboardLayout";
 import StatusBadge from "../../components/StatusBadge";
 import PurchaseOrderDetailModal from "../../components/PurchaseOrderDetailModal";
+import CreatePurchaseOrderModal from "../../components/CreatePurchaseOrderModal";
 import { getPurchaseOrders, exportPurchaseOrders } from "../../api/purchaseOrderApi";
 import { getVendors } from "../../api/vendorApi";
 import { PO_STATUSES, PO_PAYMENT_STATUSES } from "../../types/purchaseOrder";
 import type { PaginatedPurchaseOrders, PurchaseOrderFilters } from "../../types/purchaseOrder";
 import type { Vendor } from "../../types/vendor";
+import EditPurchaseOrderModal from "../../components/EditPurchaseOrderModal";
 
 const currency = new Intl.NumberFormat("en-IN", {
   style: "currency",
@@ -32,6 +34,8 @@ export default function VendorEntries() {
   const [error, setError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
   const [viewingPO, setViewingPO] = useState<string | null>(null);
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [editingPO, setEditingPO] = useState<string | null>(null);
 
   useEffect(() => {
     getVendors().then(setVendors).catch(() => setVendors([]));
@@ -94,9 +98,8 @@ export default function VendorEntries() {
             </p>
           </div>
           <button
-            disabled
-            title="Add Vendor Entry — coming soon"
-            className="flex items-center gap-2 bg-black text-white text-sm px-4 py-2 rounded-lg opacity-50 cursor-not-allowed"
+            onClick={() => setShowCreateModal(true)}
+            className="flex items-center gap-2 bg-black text-white text-sm px-4 py-2 rounded-lg hover:bg-gray-800"
           >
             <Plus size={16} /> Add Vendor Entry
           </button>
@@ -240,11 +243,12 @@ export default function VendorEntries() {
                             <Eye size={15} />
                           </button>
                           <button
-                            disabled
-                            title="Edit — coming soon"
-                            className="text-gray-200 cursor-not-allowed"
+                            onClick={() => setEditingPO(po.po_number)}
+                            className="text-gray-400 hover:text-gray-700"
+                            title="Edit"
                           >
                             <Pencil size={15} />
+                            
                           </button>
                         </div>
                       </td>
@@ -282,6 +286,21 @@ export default function VendorEntries() {
 
       {viewingPO && (
         <PurchaseOrderDetailModal poNumber={viewingPO} onClose={() => setViewingPO(null)} />
+      )}
+
+      {showCreateModal && (
+        <CreatePurchaseOrderModal
+          onClose={() => setShowCreateModal(false)}
+          onCreated={() => setPage(1)}
+        />
+      )}
+
+      {editingPO && (
+        <EditPurchaseOrderModal
+          poNumber={editingPO}
+          onClose={() => setEditingPO(null)}
+          onUpdated={() => setPage(1)}
+        />
       )}
     </DashboardLayout>
   );
