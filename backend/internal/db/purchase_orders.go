@@ -20,10 +20,18 @@ type PurchaseOrder struct {
 	VendorName           string     `json:"vendor_name"`
 	Status               string     `json:"status"`
 	PaymentStatus        string     `json:"payment_status"`
+	GSTPct               float64    `json:"gst_pct"`
 	OrderedDate          *time.Time `json:"ordered_date"`
 	ExpectedDeliveryDate *time.Time `json:"expected_delivery_date"`
 	InvoiceNo            *string    `json:"invoice_no"`
+	BaseTotal            float64    `json:"base_total"`
+	PackagingTotal       float64    `json:"packaging_total"`
+	OtherChargesTotal    float64    `json:"other_charges_total"`
+	GrossAmount          float64    `json:"gross_amount"`
+	GSTAmount            float64    `json:"gst_amount"`
 	LandingCost          float64    `json:"landing_cost"`
+	SellingTotal         float64    `json:"selling_total"`
+	GrossProfit          float64    `json:"gross_profit"`
 	GrossMarginPct       float64    `json:"gross_margin_pct"`
 	TotalQty             int        `json:"total_qty"`
 }
@@ -193,6 +201,7 @@ type PurchaseOrderDetail struct {
 	ComputedGrandTotal float64          `json:"computed_grand_total"`
 	StoredLandingCost  float64          `json:"stored_landing_cost"`
 	Discrepancy        float64          `json:"discrepancy"`
+	ActualGSTPct       float64          `json:"actual_gst_pct"`
 }
 
 var ErrPurchaseOrderNotFound = errors.New("purchase order not found")
@@ -202,21 +211,32 @@ func GetPurchaseOrderDetail(ctx context.Context, pool *pgxpool.Pool, poNumber st
 
 	err := pool.QueryRow(ctx, `
 		SELECT po.po_number, po.customer_order_no, po.vendor_id, v.name,
-		       po.status, po.payment_status, po.ordered_date, po.expected_delivery_date,
-		       po.invoice_no, po.landing_cost, po.gross_margin_pct, po.total_qty
+		       po.status, po.payment_status, po.gst_pct, po.ordered_date, po.expected_delivery_date,
+		       po.invoice_no, po.base_total, po.packaging_total, po.other_charges_total,
+		       po.gross_amount, po.gst_amount, po.landing_cost, po.selling_total,
+		       po.gross_profit, po.gross_margin_pct, po.total_qty
 		FROM finance_purchase_orders po
 		JOIN finance_vendors v ON v.vendor_id = po.vendor_id
 		WHERE po.po_number = $1
 	`, poNumber).Scan(
 		&d.PONumber, &d.CustomerOrderNo, &d.VendorID, &d.VendorName,
-		&d.Status, &d.PaymentStatus, &d.OrderedDate, &d.ExpectedDeliveryDate,
-		&d.InvoiceNo, &d.LandingCost, &d.GrossMarginPct, &d.TotalQty,
+		&d.Status, &d.PaymentStatus, &d.GSTPct, &d.OrderedDate, &d.ExpectedDeliveryDate,
+		&d.InvoiceNo, &d.BaseTotal, &d.PackagingTotal, &d.OtherChargesTotal,
+		&d.GrossAmount, &d.GSTAmount, &d.LandingCost, &d.SellingTotal,
+		&d.GrossProfit, &d.GrossMarginPct, &d.TotalQty,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrPurchaseOrderNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("querying purchase order header: %w", err)
+	}
+
+	// Derive the real GST percentage from the actual stored amounts
+	// (gst included minus gst excluded), rather than trusting gst_pct,
+	// which may have been set from a default rather than real invoice data.
+	if d.GrossAmount > 0 {
+		d.ActualGSTPct = (d.GSTAmount / d.GrossAmount) * 100
 	}
 
 	rows, err := pool.Query(ctx, `

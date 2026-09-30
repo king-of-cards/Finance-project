@@ -88,6 +88,7 @@ export default function EditPurchaseOrderModal({ poNumber, onClose, onUpdated }:
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [includeGstInMargin, setIncludeGstInMargin] = useState(false);
 
   useEffect(() => {
     getVendors().then(setVendors).catch(() => setVendors([]));
@@ -160,11 +161,29 @@ export default function EditPurchaseOrderModal({ poNumber, onClose, onUpdated }:
     const gst = base * (gstPct / 100); // matches backend: GST applies to base only
     const landingCost = gross + gst;
     const sellingTotal = skus.reduce((s, sku) => s + skuSellingTotal(sku), 0);
-    const grossProfit = sellingTotal - landingCost;
+    // Margin base switches with the "Include GST in margin" toggle:
+    // excluded (default) treats GST as a pass-through, not a real cost — uses `gross`
+    // included treats GST as a real cost to the business — uses `landingCost`
+    const marginBasis = includeGstInMargin ? landingCost : gross;
+    const grossProfit = sellingTotal - marginBasis;
     const marginPct = sellingTotal > 0 ? (grossProfit / sellingTotal) * 100 : 0;
     const landingPerUnit = totalQty > 0 ? landingCost / totalQty : 0;
-    return { totalQty, base, packaging, charges, gross, gst, landingCost, sellingTotal, grossProfit, marginPct, landingPerUnit };
-  }, [skus, gstPct]);
+
+    // Derived GST%, worked backward from the two totals themselves:
+    // (Total Incl GST − Total Excl GST) / Total Excl GST × 100
+    // This is a sanity check against the selected gstPct dropdown — if they
+    // don't match, either the stored totals are stale or gstPct was edited
+    // without a recompute. Naturally runs a little below gstPct whenever
+    // packaging/charges > 0, since GST here applies to base only, not gross.
+    const derivedGstPct = gross > 0 ? (gst / gross) * 100 : 0;
+    const gstMismatch = Math.abs(derivedGstPct - gstPct) > 0.5;
+
+    return {
+      totalQty, base, packaging, charges, gross, gst, landingCost,
+      sellingTotal, grossProfit, marginPct, landingPerUnit,
+      derivedGstPct, gstMismatch,
+    };
+  }, [skus, gstPct, includeGstInMargin]);
 
   const validate = (): string | null => {
     if (!customerOrderNo.trim()) return "Customer order no. is required";
@@ -357,6 +376,20 @@ export default function EditPurchaseOrderModal({ poNumber, onClose, onUpdated }:
                         </option>
                       ))}
                     </select>
+                    <label className="flex items-center gap-1.5 mt-2 text-xs text-gray-500">
+                      <input
+                        type="checkbox"
+                        checked={includeGstInMargin}
+                        onChange={(e) => setIncludeGstInMargin(e.target.checked)}
+                      />
+                      Include GST in margin
+                    </label>
+                    {totals.gstMismatch && (
+                      <p className="text-[10px] text-amber-600 mt-1">
+                        Effective GST from totals ({totals.derivedGstPct.toFixed(2)}%) doesn't match
+                        the selected {gstPct}% — check for stale data or packaging/charges skew.
+                      </p>
+                    )}
                   </div>
                   <div className="col-span-3">
                     <label className="text-xs text-gray-500">Remarks</label>
@@ -539,6 +572,13 @@ export default function EditPurchaseOrderModal({ poNumber, onClose, onUpdated }:
                     <span className="text-gray-400">GST</span>
                     <span>{currency.format(totals.gst)}</span>
                   </div>
+                  <div className="flex justify-between text-xs">
+                    <span className="text-gray-400">Effective GST %</span>
+                    <span className={totals.gstMismatch ? "text-amber-600 font-medium" : "text-gray-500"}>
+                      {totals.derivedGstPct.toFixed(2)}%
+                      {totals.gstMismatch && " ⚠"}
+                    </span>
+                  </div>
                   <div className="flex justify-between font-semibold border-t border-gray-200 pt-2">
                     <span>Landing Cost</span>
                     <span>{currency.format(totals.landingCost)}</span>
@@ -547,7 +587,9 @@ export default function EditPurchaseOrderModal({ poNumber, onClose, onUpdated }:
 
                 <div className="bg-gray-50 rounded-lg text-center py-4 mt-4">
                   <p className="text-2xl font-bold">{totals.marginPct.toFixed(1)}%</p>
-                  <p className="text-xs text-gray-400 mt-1">GROSS MARGIN</p>
+                  <p className="text-xs text-gray-400 mt-1">
+                    GROSS MARGIN {includeGstInMargin ? "(incl. GST)" : "(excl. GST)"}
+                  </p>
                 </div>
 
                 <div className="text-sm space-y-1 mt-3">

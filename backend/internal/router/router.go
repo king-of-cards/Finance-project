@@ -22,6 +22,7 @@ func New(pool *pgxpool.Pool, jwtSecret string, jwtExpiryHr int) *gin.Engine {
 	dashboardHandler := handlers.NewDashboardHandler(pool)
 	analyticsHandler := handlers.NewAnalyticsHandler(pool)
 	reportsHandler := handlers.NewReportsHandler(pool)
+	salesPurchaseHandler := handlers.NewSalesPurchaseHandler(pool)
 
 	api := r.Group("/api")
 	{
@@ -78,6 +79,26 @@ func New(pool *pgxpool.Pool, jwtSecret string, jwtExpiryHr int) *gin.Engine {
 			protected.GET("/dashboard/overview", dashboardHandler.GetOverview)
 			protected.GET("/analytics/overview", analyticsHandler.GetOverview)
 			protected.GET("/reports/export", reportsHandler.ExportReport)
+			protected.GET("/sales-data", salesPurchaseHandler.GetSalesData)
+			protected.GET("/sales-data/:id", salesPurchaseHandler.GetSalesByID)
+			protected.POST("/sales-data", salesPurchaseHandler.CreateSales)
+			protected.PUT("/sales-data/:id", salesPurchaseHandler.UpdateSales)
+			protected.DELETE("/sales-data/:id", salesPurchaseHandler.DeleteSales)
+
+			protected.GET("/purchase-data", salesPurchaseHandler.GetPurchaseData)
+			protected.GET("/purchase-data/:id", salesPurchaseHandler.GetPurchaseByID)
+			protected.POST("/purchase-data", salesPurchaseHandler.CreatePurchase)
+			protected.PUT("/purchase-data/:id", salesPurchaseHandler.UpdatePurchase)
+			protected.DELETE("/purchase-data/:id", salesPurchaseHandler.DeletePurchase)
+
+			// Bulk upload and templates
+			protected.POST("/sales-data/bulk", salesPurchaseHandler.BulkUploadSales)
+			protected.GET("/sales-data/template", salesPurchaseHandler.SalesTemplate)
+			protected.POST("/purchase-data/bulk", salesPurchaseHandler.BulkUploadPurchase)
+			protected.GET("/purchase-data/template", salesPurchaseHandler.PurchaseTemplate)
+			protected.GET("/sales-data/export", salesPurchaseHandler.ExportSales)
+			protected.GET("/purchase-data/export", salesPurchaseHandler.ExportPurchase)
+
 		}
 	}
 

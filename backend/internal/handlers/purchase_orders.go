@@ -162,10 +162,6 @@ func (h *PurchaseOrderHandler) CreatePurchaseOrder(c *gin.Context) {
 	}
 	createdBy := userIDVal.(string)
 
-	if req.GSTPct == 0 {
-		req.GSTPct = 18
-	}
-
 	var skus []db.CreateSKUInput
 	for _, s := range req.SKUs {
 		var charges []db.CreateChargeInput

@@ -1,197 +1,101 @@
--- ============================================================
--- King of Cards -- Finance / Procurement Schema
--- All tables prefixed "finance_" to avoid collisions with the
--- existing card-game tables (users, vendors, audit_log, etc.)
--- already present in the "public" schema of this same database.
---
--- Safe to run directly with:
---   psql "$DATABASE_URL" -f db/finance_schema.sql
--- ============================================================
+-- =====================================================================
+-- OUTSIDE SUPPLIER 26-27 (sheet: Aakarshak Cards)  ->  PostgreSQL
+-- Blue columns in the sheet  = sales_data
+-- Orange columns in the sheet = purchase_data
+-- Every sheet (tab) = one supplier -> supplier_name column
+-- Run:  psql "$DATABASE_URL" -f aakarshak_sales_purchase.sql
+-- =====================================================================
+
+DROP TABLE IF EXISTS purchase_data;
+DROP TABLE IF EXISTS sales_data;
+
+-- ---------------------------------------------------------------------
+-- SALES DATA (blue side): what we sold to the dealer
+-- ---------------------------------------------------------------------
+CREATE TABLE sales_data (
+    id             INTEGER PRIMARY KEY,
+    supplier_name  TEXT           NOT NULL,      -- sheet/tab name
+    region         TEXT,                         -- block label in sheet (e.g. HYDERABAD, vizag)
+    branch         TEXT,
+    order_no       TEXT,                         -- TEXT: some cells hold '263946 & 264760'
+    order_date     DATE,
+    invoice_no     TEXT,
+    invoice_date   DATE,
+    dealer_name    TEXT,
+    city           TEXT,
+    item_code      TEXT,
+    qty            INTEGER,
+    selling_price  NUMERIC(14,4),                -- per unit
+    total_amt      NUMERIC(14,2),
+    discount       NUMERIC(6,4),                 -- fraction: 0.10 = 10%
+    remarks        TEXT,                         -- odd cell values kept here
+    source_sheet   TEXT           NOT NULL,      -- traceability back to the Excel file
+    source_row     INTEGER        NOT NULL
+);
+
+-- ---------------------------------------------------------------------
+-- PURCHASE DATA (orange side): what we bought from the supplier
+-- ---------------------------------------------------------------------
+CREATE TABLE purchase_data (
+    id               INTEGER PRIMARY KEY,
+    sales_id         INTEGER REFERENCES sales_data(id),   -- the sale this purchase serves
+    supplier_name    TEXT           NOT NULL,
+    region           TEXT,
+    invoice_no       TEXT,                       -- supplier's invoice number
+    invoice_date     DATE,
+    vendor_code      TEXT,
+    qty              INTEGER,
+    cost_price       NUMERIC(14,4),              -- per unit
+    total_cost       NUMERIC(14,2),
+    other_charges    NUMERIC(14,2),              -- invoice-level (kept on first line only)
+    total_excl_gst   NUMERIC(14,2),              -- invoice-level (kept on first line only)
+    total_incl_gst   NUMERIC(14,2),              -- invoice-level (kept on first line only)
+    transporter_name TEXT,
+    total_amount     NUMERIC(14,2),
+    remarks          TEXT,
+    source_sheet     TEXT           NOT NULL,
+    source_row       INTEGER        NOT NULL
+);
+
+CREATE INDEX idx_sales_supplier      ON sales_data(supplier_name);
+CREATE INDEX idx_sales_order_no      ON sales_data(order_no);
+CREATE INDEX idx_sales_order_date    ON sales_data(order_date);
+CREATE INDEX idx_purchase_supplier   ON purchase_data(supplier_name);
+CREATE INDEX idx_purchase_sales_id   ON purchase_data(sales_id);
+CREATE INDEX idx_purchase_inv_date   ON purchase_data(invoice_date);
 
 BEGIN;
 
--- ---------- 1. master / reference tables ----------
+-- 13 sales rows
+INSERT INTO sales_data (id, supplier_name, region, branch, order_no, order_date, invoice_no, invoice_date, dealer_name, city, item_code, qty, selling_price, total_amt, discount, remarks, source_sheet, source_row) VALUES
+  (1, 'Aakarshak Cards', NULL, 'Ch', '264899', '2026-04-05', NULL, NULL, 'Padmini vinay', 'BENGALURU', 'KAK01680', 100, 153.31, 15330.51, 0.1, NULL, 'Aakarshak Cards', 2),
+  (2, 'Aakarshak Cards', NULL, 'HSR', '264925', '2026-04-05', NULL, NULL, 'THE ASSOCIATED MARKETING AGENCIES', 'NAGAPATTINAM', 'KAK01430', 600, 55.93, 33559.32, 0.35, NULL, 'Aakarshak Cards', 3),
+  (3, 'Aakarshak Cards', NULL, 'HSR', '264925', '2026-04-05', NULL, NULL, 'THE ASSOCIATED MARKETING AGENCIES', 'NAGAPATTINAM', 'KAK01640', 1500, 111.02, 166525.42, 0.35, NULL, 'Aakarshak Cards', 4),
+  (4, 'Aakarshak Cards', NULL, 'Wh', '265589', '2026-04-10', NULL, NULL, 'Jevetha Vijayadasan', 'BENGALURU', 'KAK01700', 100, 105.25, 10525.42, 0.1, NULL, 'Aakarshak Cards', 5),
+  (5, 'Aakarshak Cards', NULL, 'JN', '268778', '2026-04-27', 'KABRJN/1067', '2026-05-11', 'BADARI RAMESH', 'BENGALURU', 'KAK01740', 350, 81.99, 28697.03, 0.25, NULL, 'Aakarshak Cards', 6),
+  (6, 'Aakarshak Cards', NULL, 'JN', '270300', '2026-05-12', 'KABRJN/1093', '2026-05-27', 'ARAVINDA', 'BENGALURU', 'KAK01190', 100, 43.25, 4324.58, 0.19, NULL, 'Aakarshak Cards', 7),
+  (7, 'Aakarshak Cards', NULL, 'CH', '272621', '2026-06-08', 'KABRCH/3698', '2026-07-04', 'Vikram shankar', 'BENGALURU', 'KAK01350', 300, 53.39, 16016.95, 0.4, NULL, 'Aakarshak Cards', 8),
+  (8, 'Aakarshak Cards', NULL, 'HSR', '273643', '2026-06-21', 'KABRHR/922', '2026-07-06', 'Madhu', 'HASSAN', 'KAK01160', 500, 32.03, 16016.95, 0.4, NULL, 'Aakarshak Cards', 9),
+  (9, 'Aakarshak Cards', NULL, 'CH', '275396', '2026-07-10', 'KABRCH/3750', '2026-07-17', 'NANI KRISHNA EMPORIUM', 'EAST GODAVARI', 'KAK01190', 100, 46.61, 4661, 0.13, NULL, 'Aakarshak Cards', 10),
+  (10, 'Aakarshak Cards', NULL, 'CH', '275530', '2026-07-11', 'KABRCH/3845', '2026-08-03', 'Ayesha', 'BENGALURU', 'KAK01120', 500, 35.59, 17796.61, 0.33, NULL, 'Aakarshak Cards', 11),
+  (11, 'Aakarshak Cards', NULL, 'CH', '275396', '2026-07-10', 'KABRCH/3750', '2026-07-17', 'NANI KRISHNA EMPORIUM', 'EAST GODAVARI', 'KAK01190', 50, 46.61, 2330.5, 0.13, NULL, 'Aakarshak Cards', 12),
+  (12, 'Aakarshak Cards', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'SAMPLES', 0, 0, 0, NULL, 'Sample entry: sheet has a merged "Samples" label instead of order details', 'Aakarshak Cards', 13),
+  (13, 'Aakarshak Cards', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'SAMPLES', 0, 0, 0, NULL, 'Sample entry: sheet has a merged "Samples" label instead of order details', 'Aakarshak Cards', 14);
 
-CREATE TABLE IF NOT EXISTS finance_users (
-    user_id     VARCHAR(20)  PRIMARY KEY,
-    name        VARCHAR(120) NOT NULL,
-    role        VARCHAR(20)  NOT NULL CHECK (role IN ('finance', 'admin', 'approver')),
-    email       VARCHAR(160) UNIQUE,
-    created_at  TIMESTAMPTZ  NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS finance_vendors (
-    vendor_id           VARCHAR(20)  PRIMARY KEY,          -- e.g. VN-001
-    name                VARCHAR(160) NOT NULL,
-    city                VARCHAR(80),
-    contact_person      VARCHAR(120),
-    phone               VARCHAR(30),
-    email               VARCHAR(160),
-    address             TEXT,
-    gst_number          VARCHAR(20),
-    pan_number          VARCHAR(15),
-    payment_terms       VARCHAR(30) NOT NULL DEFAULT 'Net 30'
-        CHECK (payment_terms IN ('Net 15','Net 30','Net 45','Advance 50%','On Delivery')),
-    avg_delivery_days   INTEGER     NOT NULL DEFAULT 7,
-    rating              SMALLINT    CHECK (rating BETWEEN 1 AND 5),
-    status              VARCHAR(20) NOT NULL DEFAULT 'Active'
-        CHECK (status IN ('Active','Inactive')),
-    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS finance_charge_types (
-    charge_type_id      VARCHAR(30)   PRIMARY KEY,          -- e.g. 'nameplate'
-    name                VARCHAR(60)   NOT NULL UNIQUE,       -- 'Nameplate'
-    default_rate_min    NUMERIC(10,2) NOT NULL DEFAULT 0,
-    default_rate_max    NUMERIC(10,2) NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS finance_app_settings (
-    setting_key    VARCHAR(60) PRIMARY KEY,
-    setting_value  TEXT        NOT NULL,
-    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
--- ---------- 2. transactional core ----------
-
-CREATE TABLE IF NOT EXISTS finance_purchase_orders (
-    po_number               VARCHAR(20)  PRIMARY KEY,     -- e.g. PO-2026-1000
-    customer_order_no       VARCHAR(20)  NOT NULL,        -- e.g. ORD-5200
-    vendor_id                VARCHAR(20)  NOT NULL REFERENCES finance_vendors(vendor_id),
-    created_by                VARCHAR(20)  NOT NULL REFERENCES finance_users(user_id),
-    approver_id                VARCHAR(20)  REFERENCES finance_users(user_id),
-
-    status                       VARCHAR(30) NOT NULL DEFAULT 'PO Raised'
-        CHECK (status IN ('PO Raised','Waiting for Vendor','Received','Verified',
-                           'Pending Approval','Approved','Paid','Rejected','Cancelled','Hold')),
-    payment_status                 VARCHAR(20) NOT NULL DEFAULT 'Unpaid'
-        CHECK (payment_status IN ('Unpaid','Payment Ready','Paid')),
-
-    gst_pct                          NUMERIC(5,2) NOT NULL DEFAULT 18,
-
-    ordered_date                      DATE,
-    expected_delivery_date              DATE,
-    received_date                        DATE,
-    invoice_no                            VARCHAR(40),
-    invoice_date                           DATE,
-    due_date                                DATE,
-    approval_date                            DATE,
-
-    -- financial snapshot from computeEntry() -- frozen once written,
-    -- never recomputed live, so approved totals can't drift
-    base_total                 NUMERIC(14,2) NOT NULL DEFAULT 0,
-    packaging_total            NUMERIC(14,2) NOT NULL DEFAULT 0,
-    transport_total            NUMERIC(14,2) NOT NULL DEFAULT 0,
-    handling_total             NUMERIC(14,2) NOT NULL DEFAULT 0,
-    other_charges_total        NUMERIC(14,2) NOT NULL DEFAULT 0,
-    gross_amount               NUMERIC(14,2) NOT NULL DEFAULT 0,
-    gst_amount                 NUMERIC(14,2) NOT NULL DEFAULT 0,
-    landing_cost               NUMERIC(14,2) NOT NULL DEFAULT 0,  -- final payable
-    total_qty                  INTEGER      NOT NULL DEFAULT 0,
-    landing_cost_per_unit      NUMERIC(14,2) NOT NULL DEFAULT 0,
-    selling_total              NUMERIC(14,2) NOT NULL DEFAULT 0,
-    gross_profit               NUMERIC(14,2) NOT NULL DEFAULT 0,
-    gross_margin_pct           NUMERIC(6,2)  NOT NULL DEFAULT 0,
-    landing_pct                NUMERIC(6,2)  NOT NULL DEFAULT 0,
-
-    remarks         TEXT,
-    delivery_note   TEXT,
-    locked          BOOLEAN     NOT NULL DEFAULT false,
-
-    created_date    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    modified_date   TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE INDEX IF NOT EXISTS idx_po_vendor         ON finance_purchase_orders(vendor_id);
-CREATE INDEX IF NOT EXISTS idx_po_status         ON finance_purchase_orders(status);
-CREATE INDEX IF NOT EXISTS idx_po_payment_status ON finance_purchase_orders(payment_status);
-
-CREATE TABLE IF NOT EXISTS finance_order_line_items (
-    line_item_id             BIGSERIAL     PRIMARY KEY,
-    po_number                VARCHAR(20)   NOT NULL REFERENCES finance_purchase_orders(po_number) ON DELETE CASCADE,
-    sku_code                 VARCHAR(40),
-    product_name             VARCHAR(160)  NOT NULL,
-    quantity                 INTEGER       NOT NULL CHECK (quantity > 0),
-    rate_per_unit             NUMERIC(10,2) NOT NULL CHECK (rate_per_unit >= 0),
-    packaging_flat             NUMERIC(10,2) NOT NULL DEFAULT 0,
-    selling_price_per_unit       NUMERIC(10,2) NOT NULL DEFAULT 0
-);
-
-CREATE INDEX IF NOT EXISTS idx_line_items_po ON finance_order_line_items(po_number);
-
-CREATE TABLE IF NOT EXISTS finance_line_item_charges (
-    charge_id        BIGSERIAL     PRIMARY KEY,
-    line_item_id     BIGINT        NOT NULL REFERENCES finance_order_line_items(line_item_id) ON DELETE CASCADE,
-    charge_type_id   VARCHAR(30)   NOT NULL REFERENCES finance_charge_types(charge_type_id),
-    rate_per_piece   NUMERIC(10,2) NOT NULL DEFAULT 0
-);
-
-CREATE INDEX IF NOT EXISTS idx_line_charges_item ON finance_line_item_charges(line_item_id);
-
--- ---------- 3. supporting / audit tables ----------
-
-CREATE TABLE IF NOT EXISTS finance_order_comments (
-    comment_id     BIGSERIAL   PRIMARY KEY,
-    po_number      VARCHAR(20) NOT NULL REFERENCES finance_purchase_orders(po_number) ON DELETE CASCADE,
-    author_id      VARCHAR(20) NOT NULL REFERENCES finance_users(user_id),
-    comment_text   TEXT        NOT NULL,
-    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS finance_order_status_history (
-    history_id    BIGSERIAL   PRIMARY KEY,
-    po_number     VARCHAR(20) NOT NULL REFERENCES finance_purchase_orders(po_number) ON DELETE CASCADE,
-    from_status   VARCHAR(30),
-    to_status     VARCHAR(30) NOT NULL,
-    changed_by    VARCHAR(20) NOT NULL REFERENCES finance_users(user_id),
-    note          TEXT,
-    changed_at    TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE INDEX IF NOT EXISTS idx_status_history_po ON finance_order_status_history(po_number);
-
-CREATE TABLE IF NOT EXISTS finance_attachments (
-    attachment_id   BIGSERIAL    PRIMARY KEY,
-    po_number       VARCHAR(20)  NOT NULL REFERENCES finance_purchase_orders(po_number) ON DELETE CASCADE,
-    file_name       VARCHAR(255) NOT NULL,
-    file_url        TEXT         NOT NULL,
-    uploaded_by     VARCHAR(20)  NOT NULL REFERENCES finance_users(user_id),
-    uploaded_at     TIMESTAMPTZ  NOT NULL DEFAULT now()
-);
-
-CREATE INDEX IF NOT EXISTS idx_attachments_po ON finance_attachments(po_number);
-
-COMMIT;
-
--- ============================================================
--- Reference seed data (safe to re-run — ON CONFLICT DO NOTHING)
--- ============================================================
-
-BEGIN;
-
-INSERT INTO finance_charge_types (charge_type_id, name, default_rate_min, default_rate_max) VALUES
-    ('nameplate',      'Nameplate',           1,   6),
-    ('ep_sticker',     'EP Sticker',          0.5, 3),
-    ('mgi',            'MGI',                 2,   9),
-    ('scodix',         'Scodix',              3,   12),
-    ('extra_custom',   'Extra Customisation', 2,   15),
-    ('transportation', 'Transportation',      1,   8),
-    ('handling',       'Handling',            0.5, 4)
-ON CONFLICT (charge_type_id) DO NOTHING;
-
-INSERT INTO finance_users (user_id, name, role) VALUES
-    ('U-ADMIN', 'Rahul Admin',    'admin'),
-    ('U-FIN01', 'Priya Finance',  'finance'),
-    ('U-FIN02', 'Amit Finance',   'finance'),
-    ('U-FIN03', 'Sneha Finance',  'finance'),
-    ('U-FIN04', 'Rohan Finance',  'finance')
-ON CONFLICT (user_id) DO NOTHING;
-
-INSERT INTO finance_app_settings (setting_key, setting_value) VALUES
-    ('default_gst_pct',     '18'),
-    ('currency',             'INR'),
-    ('margin_threshold_pct',  '12'),
-    ('financial_year',          'FY 2025-26')
-ON CONFLICT (setting_key) DO NOTHING;
+-- 13 purchase rows
+INSERT INTO purchase_data (id, sales_id, supplier_name, region, invoice_no, invoice_date, vendor_code, qty, cost_price, total_cost, other_charges, total_excl_gst, total_incl_gst, transporter_name, total_amount, remarks, source_sheet, source_row) VALUES
+  (1, 1, 'Aakarshak Cards', NULL, 'AC/2026-27/45', '2026-04-07', NULL, 100, 75, 7500, NULL, 7500, 8850, NULL, NULL, NULL, 'Aakarshak Cards', 2),
+  (2, 2, 'Aakarshak Cards', NULL, 'AC/2026-27/65', '2026-04-11', NULL, 600, 34.83, 20900, NULL, 20900, 24662, NULL, NULL, NULL, 'Aakarshak Cards', 3),
+  (3, 3, 'Aakarshak Cards', NULL, 'AC/2026-27/76', '2026-04-15', NULL, 1500, 67.93, 101900, NULL, 106500, 125670, NULL, NULL, NULL, 'Aakarshak Cards', 4),
+  (4, 4, 'Aakarshak Cards', NULL, 'AC/2026-27/76', '2026-04-15', NULL, 100, 46, 4600, NULL, NULL, NULL, NULL, NULL, NULL, 'Aakarshak Cards', 5),
+  (5, 5, 'Aakarshak Cards', NULL, 'AC/2026-27/112', '2026-05-01', '174', 350, 45.29, 15850, 0, 15850, 18703, NULL, NULL, NULL, 'Aakarshak Cards', 6),
+  (6, 6, 'Aakarshak Cards', NULL, 'AC/2026-27/127', '2026-05-15', '119', 100, 29, 2900, 0, 2900, 3422, NULL, NULL, NULL, 'Aakarshak Cards', 7),
+  (7, 7, 'Aakarshak Cards', NULL, 'AC/2026-27/188', '2026-06-11', '135', 300, 35, 10500, 0, 10500, 12390, NULL, NULL, NULL, 'Aakarshak Cards', 8),
+  (8, 8, 'Aakarshak Cards', NULL, 'AC/2026-27/205', '2026-06-25', '116', 500, 22.6, 11300, 0, 11300, 13334, NULL, NULL, NULL, 'Aakarshak Cards', 9),
+  (9, 9, 'Aakarshak Cards', NULL, 'AC/2026-27/234', '2026-07-11', '119', 100, 29, 2900, 0, 2900, 3422, NULL, NULL, NULL, 'Aakarshak Cards', 10),
+  (10, 10, 'Aakarshak Cards', NULL, 'AC/2026-27/239', '2026-07-16', '112', 500, 22.6, 11300, 0, 11300, 13334, NULL, NULL, NULL, 'Aakarshak Cards', 11),
+  (11, 11, 'Aakarshak Cards', NULL, 'AC/2026-27/242', '2026-07-18', '119', 50, 21, 1050, 0, 3150, 3717, NULL, NULL, NULL, 'Aakarshak Cards', 12),
+  (12, 12, 'Aakarshak Cards', NULL, 'AC/2026-27/242', '2026-07-18', 'SAMPLE SET', 145, 14.48, 2100, 0, NULL, NULL, NULL, NULL, NULL, 'Aakarshak Cards', 13),
+  (13, 13, 'Aakarshak Cards', NULL, 'AC/2026-27/270', '2026-08-01', 'SAMPLE SET', 580, 14.48, 8400, 0, 8400, 9912, NULL, NULL, NULL, 'Aakarshak Cards', 14);
 
 COMMIT;

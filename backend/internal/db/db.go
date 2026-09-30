@@ -18,7 +18,7 @@ func NewPool(ctx context.Context, cfg *config.Config) (*pgxpool.Pool, error) {
 	}
  
 	
-	poolCfg.MaxConns = 20
+	poolCfg.MaxConns = 5
 	poolCfg.MinConns = 2
 	poolCfg.MaxConnLifetime = time.Hour
 	poolCfg.MaxConnIdleTime = 30 * time.Minute
