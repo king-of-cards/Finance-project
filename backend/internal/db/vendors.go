@@ -11,47 +11,60 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// A "vendor" is a distinct supplier_name found in sales_data and/or
+// purchase_data. There is no vendor master table, so vendor_id == name.
+
+// activeWindowDays: a supplier with no order/invoice in this many days is "Inactive".
+const activeWindowDays = 90
+
 type Vendor struct {
-	VendorID        string    `json:"vendor_id"`
-	Name            string    `json:"name"`
-	City            *string   `json:"city"`
-	ContactPerson   *string   `json:"contact_person"`
-	Phone           *string   `json:"phone"`
-	Email           *string   `json:"email"`
-	Address         *string   `json:"address"`
-	GSTNumber       *string   `json:"gst_number"`
-	PANNumber       *string   `json:"pan_number"`
-	PaymentTerms    string    `json:"payment_terms"`
-	AvgDeliveryDays int       `json:"avg_delivery_days"`
-	Rating          *int16    `json:"rating"`
-	Status          string    `json:"status"`
-	CreatedAt       time.Time `json:"created_at"`
+	VendorID          string     `json:"vendor_id"` // same as name
+	Name              string     `json:"name"`
+	Status            string     `json:"status"` // derived: Active / Inactive
+	SalesRows         int        `json:"sales_rows"`
+	PurchaseRows      int        `json:"purchase_rows"`
+	TotalSales        float64    `json:"total_sales"`
+	TotalPurchase     float64    `json:"total_purchase"`
+	TotalQtySold      int        `json:"total_qty_sold"`
+	TotalQtyPurchased int        `json:"total_qty_purchased"`
+	LastOrderDate     *time.Time `json:"last_order_date"`
+	LastInvoiceDate   *time.Time `json:"last_invoice_date"`
 }
 
 type VendorDetail struct {
 	Vendor
-	TotalProcurement float64  `json:"total_procurement"`
-	AvgMargin        float64  `json:"avg_margin"`
-	OrdersCompleted  int      `json:"orders_completed"`
-	PendingOrders    int      `json:"pending_orders"`
-	AvgDelivery      *float64 `json:"avg_delivery"`
+	TotalProcurement  float64 `json:"total_procurement"` // = total_purchase (kept for frontend compatibility)
+	AvgMargin         float64 `json:"avg_margin"`        // profit / cost * 100 over OK orders
+	UniqueOrders      int     `json:"unique_orders"`
+	UniqueInvoices    int     `json:"unique_invoices"`
+	UniqueDealers     int     `json:"unique_dealers"`
+	UniqueCities      int     `json:"unique_cities"`
+	TotalOtherCharges float64 `json:"total_other_charges"`
+	TotalGST          float64 `json:"total_gst"`
+	UnlinkedSalesRows int     `json:"unlinked_sales_rows"`
 }
 
 type VendorFilters struct {
-	Status string
-	Search string
+	Status string // "Active" / "Inactive"
+	Search string // matches supplier name
 }
 
+// VendorOrder is one sales row for the supplier, with its linked purchase cost.
 type VendorOrder struct {
-	PONumber             string     `json:"po_number"`
-	Status               string     `json:"status"`
-	PaymentStatus        string     `json:"payment_status"`
-	OrderedDate          *time.Time `json:"ordered_date"`
-	ExpectedDeliveryDate *time.Time `json:"expected_delivery_date"`
-	ReceivedDate         *time.Time `json:"received_date"`
-	LandingCost          float64    `json:"landing_cost"`
-	GrossMarginPct       float64    `json:"gross_margin_pct"`
-	TotalQty             int        `json:"total_qty"`
+	ID           int        `json:"id"`
+	OrderNo      *string    `json:"order_no"`
+	OrderDate    *time.Time `json:"order_date"`
+	InvoiceNo    *string    `json:"invoice_no"`
+	InvoiceDate  *time.Time `json:"invoice_date"`
+	DealerName   *string    `json:"dealer_name"`
+	City         *string    `json:"city"`
+	ItemCode     *string    `json:"item_code"`
+	Qty          *int       `json:"qty"`
+	SellingPrice *float64   `json:"selling_price"`
+	TotalAmt     *float64   `json:"total_amt"`
+	Discount     *float64   `json:"discount"`
+	LandedCost   *float64   `json:"landed_cost"` // nil when no purchase is linked
+	MarginPct    *float64   `json:"margin_pct"`
 }
 
 type PaginatedVendorOrders struct {
@@ -62,14 +75,80 @@ type PaginatedVendorOrders struct {
 	TotalPages int           `json:"total_pages"`
 }
 
-var ErrVendorNotFound = errors.New("vendor not found ")
+var (
+	ErrVendorNotFound   = errors.New("vendor not found")
+	ErrNoFieldsToUpdate = errors.New("no fields provided to update")
+	ErrVendorReadOnly   = errors.New("vendors are derived from sales/purchase data and cannot be created or edited")
+)
 
-// buildVendorQuery is pure — no DB access — so it's unit testable in isolation.
+const vendorSummarySQL = `
+	WITH s AS (
+		SELECT supplier_name,
+		       COUNT(*)                     AS sales_rows,
+		       COALESCE(SUM(total_amt), 0)  AS total_sales,
+		       COALESCE(SUM(qty), 0)        AS qty_sold,
+		       MAX(order_date)              AS last_order_date
+		FROM sales_data
+		GROUP BY supplier_name
+	),
+	p AS (
+		SELECT supplier_name,
+		       COUNT(*)                        AS purchase_rows,
+		       COALESCE(SUM(total_cost), 0)  AS total_purchase,
+		       COALESCE(SUM(qty), 0)           AS qty_purchased,
+		       MAX(invoice_date)               AS last_invoice_date
+		FROM purchase_data
+		GROUP BY supplier_name
+	),
+	names AS (
+		SELECT supplier_name FROM s
+		UNION
+		SELECT supplier_name FROM p
+	)
+	SELECT n.supplier_name                      AS name,
+	       COALESCE(s.sales_rows, 0)            AS sales_rows,
+	       COALESCE(p.purchase_rows, 0)         AS purchase_rows,
+	       COALESCE(s.total_sales, 0)           AS total_sales,
+	       COALESCE(p.total_purchase, 0)        AS total_purchase,
+	       COALESCE(s.qty_sold, 0)              AS qty_sold,
+	       COALESCE(p.qty_purchased, 0)         AS qty_purchased,
+	       s.last_order_date                    AS last_order_date,
+	       p.last_invoice_date                  AS last_invoice_date,
+	       CASE
+	         WHEN GREATEST(s.last_order_date, p.last_invoice_date)
+	              >= CURRENT_DATE - ` + "%d" + `
+	         THEN 'Active' ELSE 'Inactive'
+	       END                                  AS status
+	FROM names n
+	LEFT JOIN s ON s.supplier_name = n.supplier_name
+	LEFT JOIN p ON p.supplier_name = n.supplier_name
+`
+
+func vendorSelect() string {
+	return fmt.Sprintf(`
+		SELECT name, status, sales_rows, purchase_rows, total_sales, total_purchase,
+		       qty_sold, qty_purchased, last_order_date, last_invoice_date
+		FROM (`+vendorSummarySQL+`) t
+	`, activeWindowDays)
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanVendor(r rowScanner) (Vendor, error) {
+	var v Vendor
+	err := r.Scan(
+		&v.Name, &v.Status, &v.SalesRows, &v.PurchaseRows, &v.TotalSales, &v.TotalPurchase,
+		&v.TotalQtySold, &v.TotalQtyPurchased, &v.LastOrderDate, &v.LastInvoiceDate,
+	)
+	v.VendorID = v.Name
+	return v, err
+}
+
+// buildVendorQuery is pure (no DB access) so it stays unit-testable.
 func buildVendorQuery(filters VendorFilters) (string, []interface{}) {
-	query := `SELECT vendor_id, name, city, contact_person, phone, email, address,
-		       gst_number, pan_number, payment_terms, avg_delivery_days, rating,
-		       status, created_at
-		FROM finance_vendors`
+	query := vendorSelect()
 
 	var conditions []string
 	var args []interface{}
@@ -80,7 +159,6 @@ func buildVendorQuery(filters VendorFilters) (string, []interface{}) {
 		args = append(args, filters.Status)
 		argPos++
 	}
-
 	if filters.Search != "" {
 		conditions = append(conditions, fmt.Sprintf("name ILIKE $%d", argPos))
 		args = append(args, "%"+filters.Search+"%")
@@ -90,7 +168,6 @@ func buildVendorQuery(filters VendorFilters) (string, []interface{}) {
 	if len(conditions) > 0 {
 		query += " WHERE " + strings.Join(conditions, " AND ")
 	}
-
 	query += " ORDER BY name"
 
 	return query, args
@@ -101,18 +178,14 @@ func GetVendors(ctx context.Context, pool *pgxpool.Pool, filters VendorFilters) 
 
 	rows, err := pool.Query(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("querying finance_vendors: %w", err)
+		return nil, fmt.Errorf("querying vendors: %w", err)
 	}
 	defer rows.Close()
 
-	var vendors []Vendor
+	vendors := []Vendor{}
 	for rows.Next() {
-		var v Vendor
-		if err := rows.Scan(
-			&v.VendorID, &v.Name, &v.City, &v.ContactPerson, &v.Phone, &v.Email,
-			&v.Address, &v.GSTNumber, &v.PANNumber, &v.PaymentTerms,
-			&v.AvgDeliveryDays, &v.Rating, &v.Status, &v.CreatedAt,
-		); err != nil {
+		v, err := scanVendor(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scanning vendor row: %w", err)
 		}
 		vendors = append(vendors, v)
@@ -123,52 +196,64 @@ func GetVendors(ctx context.Context, pool *pgxpool.Pool, filters VendorFilters) 
 	return vendors, nil
 }
 
+// GetVendorDetail: vendorID is the supplier_name.
 func GetVendorDetail(ctx context.Context, pool *pgxpool.Pool, vendorID string) (*VendorDetail, error) {
 	var d VendorDetail
 
-	err := pool.QueryRow(ctx, `
-		SELECT vendor_id, name, city, contact_person, phone, email, address,
-		       gst_number, pan_number, payment_terms, avg_delivery_days, rating,
-		       status, created_at
-		FROM finance_vendors
-		WHERE vendor_id = $1
-	`, vendorID).Scan(
-		&d.VendorID, &d.Name, &d.City, &d.ContactPerson, &d.Phone, &d.Email,
-		&d.Address, &d.GSTNumber, &d.PANNumber, &d.PaymentTerms,
-		&d.AvgDeliveryDays, &d.Rating, &d.Status, &d.CreatedAt,
-	)
+	v, err := scanVendor(pool.QueryRow(ctx, vendorSelect()+" WHERE name = $1", vendorID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrVendorNotFound
 	}
 	if err != nil {
-		return nil, fmt.Errorf("quering vendor: %w", err)
+		return nil, fmt.Errorf("querying vendor: %w", err)
+	}
+	d.Vendor = v
+	d.TotalProcurement = v.TotalPurchase
+
+	err = pool.QueryRow(ctx, `
+		SELECT COUNT(DISTINCT order_no),
+		       COUNT(DISTINCT invoice_no),
+		       COUNT(DISTINCT dealer_name),
+		       COUNT(DISTINCT city)
+		FROM sales_data
+		WHERE supplier_name = $1
+	`, vendorID).Scan(&d.UniqueOrders, &d.UniqueInvoices, &d.UniqueDealers, &d.UniqueCities)
+	if err != nil {
+		return nil, fmt.Errorf("querying vendor sales rollups: %w", err)
 	}
 
 	err = pool.QueryRow(ctx, `
-		SELECT
-			COALESCE(SUM(landing_cost), 0) AS total_procurement,
-			COALESCE(AVG(gross_margin_pct), 0) AS avg_margin,
-			COUNT(*) FILTER (WHERE status IN ('Received','Verified','Approved','Paid')) AS orders_completed,
-			COUNT(*) FILTER (WHERE status IN ('PO Raised','Waiting for Vendor','Pending Approval')) AS pending_orders,
-			AVG(received_date - ordered_date) FILTER (WHERE received_date IS NOT 
-			 NULL AND ordered_date IS NOT NULL) AS avg_delivery
-		FROM finance_purchase_orders
-		WHERE vendor_id = $1
-	`, vendorID).Scan(
-		&d.TotalProcurement, &d.AvgMargin, &d.OrdersCompleted, &d.PendingOrders, &d.AvgDelivery,
-	)
+		SELECT COALESCE(SUM(other_charges), 0),
+		       COALESCE(SUM(COALESCE(total_incl_gst, 0) - COALESCE(total_excl_gst, 0)), 0)
+		FROM purchase_data
+		WHERE supplier_name = $1
+	`, vendorID).Scan(&d.TotalOtherCharges, &d.TotalGST)
 	if err != nil {
-		return nil, fmt.Errorf("quering vendor rollups: %w", err)
+		return nil, fmt.Errorf("querying vendor purchase rollups: %w", err)
+	}
+
+	ms, err := GetMarginSummary(ctx, pool, AnalyticsFilters{Supplier: vendorID})
+	if err != nil {
+		return nil, fmt.Errorf("querying vendor margin: %w", err)
+	}
+	d.AvgMargin = ms.MarginPct
+
+	err = pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM sales_data s
+		WHERE s.supplier_name = $1
+		  AND NOT EXISTS (SELECT 1 FROM purchase_data p WHERE p.sales_id = s.id)
+	`, vendorID).Scan(&d.UnlinkedSalesRows)
+	if err != nil {
+		return nil, fmt.Errorf("querying vendor unlinked sales: %w", err)
 	}
 
 	return &d, nil
-
 }
 
 func GetVendorOrders(ctx context.Context, pool *pgxpool.Pool, vendorID string, page, limit int) (*PaginatedVendorOrders, error) {
 	var total int
 	err := pool.QueryRow(ctx, `
-		SELECT COUNT(*) FROM finance_purchase_orders WHERE vendor_id = $1
+		SELECT COUNT(*) FROM sales_data WHERE supplier_name = $1
 	`, vendorID).Scan(&total)
 	if err != nil {
 		return nil, fmt.Errorf("counting vendor orders: %w", err)
@@ -176,12 +261,17 @@ func GetVendorOrders(ctx context.Context, pool *pgxpool.Pool, vendorID string, p
 
 	offset := (page - 1) * limit
 
-	rows, err := pool.Query(ctx, `
-		SELECT po_number, status, payment_status, ordered_date, expected_delivery_date,
-		       received_date, landing_cost, gross_margin_pct, total_qty
-		FROM finance_purchase_orders
-		WHERE vendor_id = $1
-		ORDER BY ordered_date DESC NULLS LAST
+	rows, err := pool.Query(ctx, linkedCTE+`
+		SELECT s.id, s.order_no, s.order_date, s.invoice_no, s.invoice_date,
+		       s.dealer_name, s.city, s.item_code, s.qty, s.selling_price,
+		       s.total_amt, s.discount, pc.landed_cost,
+		       CASE WHEN pc.landed_cost IS NOT NULL AND pc.landed_cost <> 0 AND s.total_amt IS NOT NULL
+		            THEN (s.total_amt - pc.landed_cost) / pc.landed_cost * 100
+		       END AS margin_pct
+		FROM sales_data s
+		LEFT JOIN pc ON pc.sales_id = s.id
+		WHERE s.supplier_name = $1
+		ORDER BY s.order_date DESC NULLS LAST, s.id DESC
 		LIMIT $2 OFFSET $3
 	`, vendorID, limit, offset)
 	if err != nil {
@@ -189,12 +279,13 @@ func GetVendorOrders(ctx context.Context, pool *pgxpool.Pool, vendorID string, p
 	}
 	defer rows.Close()
 
-	var orders []VendorOrder
+	orders := []VendorOrder{}
 	for rows.Next() {
 		var o VendorOrder
 		if err := rows.Scan(
-			&o.PONumber, &o.Status, &o.PaymentStatus, &o.OrderedDate, &o.ExpectedDeliveryDate,
-			&o.ReceivedDate, &o.LandingCost, &o.GrossMarginPct, &o.TotalQty,
+			&o.ID, &o.OrderNo, &o.OrderDate, &o.InvoiceNo, &o.InvoiceDate,
+			&o.DealerName, &o.City, &o.ItemCode, &o.Qty, &o.SellingPrice,
+			&o.TotalAmt, &o.Discount, &o.LandedCost, &o.MarginPct,
 		); err != nil {
 			return nil, fmt.Errorf("scanning vendor order row: %w", err)
 		}
@@ -204,7 +295,7 @@ func GetVendorOrders(ctx context.Context, pool *pgxpool.Pool, vendorID string, p
 		return nil, fmt.Errorf("iterating vendor order rows: %w", err)
 	}
 
-	totalPages := (total + limit - 1) / limit // ceiling division
+	totalPages := (total + limit - 1) / limit
 	if totalPages == 0 {
 		totalPages = 1
 	}
@@ -218,6 +309,10 @@ func GetVendorOrders(ctx context.Context, pool *pgxpool.Pool, vendorID string, p
 	}, nil
 }
 
+// ---- Write operations -------------------------------------------------
+// There is no vendor table any more, so these are no-ops that return
+// ErrVendorReadOnly. They exist only so the existing handler still compiles.
+
 type CreateVendorInput struct {
 	Name          string
 	City          *string
@@ -228,61 +323,6 @@ type CreateVendorInput struct {
 	GSTNumber     *string
 	PANNumber     *string
 	PaymentTerms  string
-}
-
-func generateNextVendorID(ctx context.Context, pool *pgxpool.Pool) (string, error) {
-	var maxNum int
-
-	err := pool.QueryRow(ctx, `
-		SELECT COALESCE(MAX(CAST(SUBSTRING(vendor_id FROM 2) AS INTEGER)), 0)
-		FROM finance_vendors
-		WHERE vendor_id ~ '^V[0-9]+$'
-	`).Scan(&maxNum)
-	if err != nil {
-		return "", fmt.Errorf("generating next vendor ID: %w", err)
-	}
-	return fmt.Sprintf("V%03d", maxNum+1), nil
-
-}
-
-func CreateVendor(ctx context.Context, pool *pgxpool.Pool, input CreateVendorInput) (*Vendor, error) {
-	const maxRetries = 3
-
-	for attempt := 0; attempt < maxRetries; attempt++ {
-		vendorID, err := generateNextVendorID(ctx, pool)
-		if err != nil {
-			return nil, err
-		}
-
-		var v Vendor
-
-		query := `
-			INSERT INTO finance_vendors
-				(vendor_id, name, city, contact_person, phone, email, address, gst_number, pan_number, payment_terms)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE(NULLIF($10, ''), 'Net 30'))
-			RETURNING vendor_id, name, city, contact_person, phone, email, address,
-			          gst_number, pan_number, payment_terms, avg_delivery_days, rating, status, created_at
-		`
-
-		err = pool.QueryRow(ctx, query, vendorID, input.Name, input.City, input.ContactPerson, input.Phone, input.Email,
-			input.Address, input.GSTNumber, input.PANNumber, input.PaymentTerms,
-		).Scan(
-			&v.VendorID, &v.Name, &v.City, &v.ContactPerson, &v.Phone, &v.Email,
-			&v.Address, &v.GSTNumber, &v.PANNumber, &v.PaymentTerms,
-			&v.AvgDeliveryDays, &v.Rating, &v.Status, &v.CreatedAt,
-		)
-		if err == nil {
-			return &v, nil
-		}
-
-		if strings.Contains(err.Error(), "duplicate key") {
-			continue
-		}
-
-		return nil, fmt.Errorf("creating vendor: %w", err)
-	}
-
-	return nil, fmt.Errorf("creating vendor: exhausted retries generating a unique vendor_id")
 }
 
 type UpdateVendorInput struct {
@@ -299,84 +339,14 @@ type UpdateVendorInput struct {
 	Rating        *int16
 }
 
-var ErrNoFieldsToUpdate = errors.New("no fields provided to update")
+func CreateVendor(ctx context.Context, pool *pgxpool.Pool, input CreateVendorInput) (*Vendor, error) {
+	return nil, ErrVendorReadOnly
+}
 
 func UpdateVendor(ctx context.Context, pool *pgxpool.Pool, vendorID string, input UpdateVendorInput) (*Vendor, error) {
-	var setClauses []string
-	var args []interface{}
-	argPos := 1
-
-	addField := func(column string, value interface{}) {
-		setClauses = append(setClauses, fmt.Sprintf("%s = $%d", column, argPos))
-		args = append(args, value)
-		argPos++
-	}
-
-	if input.Name != nil {
-		addField("name", *input.Name)
-	}
-	if input.City != nil {
-		addField("city", *input.City)
-	}
-	if input.ContactPerson != nil {
-		addField("contact_person", *input.ContactPerson)
-	}
-	if input.Phone != nil {
-		addField("phone", *input.Phone)
-	}
-	if input.Email != nil {
-		addField("email", *input.Email)
-	}
-	if input.Address != nil {
-		addField("address", *input.Address)
-	}
-	if input.GSTNumber != nil {
-		addField("gst_number", *input.GSTNumber)
-	}
-	if input.PANNumber != nil {
-		addField("pan_number", *input.PANNumber)
-	}
-	if input.PaymentTerms != nil {
-		addField("payment_terms", *input.PaymentTerms)
-	}
-	if input.Status != nil {
-		addField("status", *input.Status)
-	}
-	if input.Rating != nil {
-		addField("rating", *input.Rating)
-	}
-
-	if len(setClauses) == 0 {
-		return nil, ErrNoFieldsToUpdate
-	}
-	query := fmt.Sprintf(`
-		UPDATE finance_vendors
-		SET %s
-		WHERE vendor_id = $%d
-		RETURNING vendor_id, name, city, contact_person, phone, email, address,
-		          gst_number, pan_number, payment_terms, avg_delivery_days, rating, status, created_at
-	`, strings.Join(setClauses, ", "), argPos)
-
-	args = append(args, vendorID)
-	var v Vendor
-	err := pool.QueryRow(ctx, query, args...).Scan(
-		&v.VendorID, &v.Name, &v.City, &v.ContactPerson, &v.Phone, &v.Email,
-		&v.Address, &v.GSTNumber, &v.PANNumber, &v.PaymentTerms,
-		&v.AvgDeliveryDays, &v.Rating, &v.Status, &v.CreatedAt,
-	)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrVendorNotFound
-	}
-	if err != nil {
-		return nil, fmt.Errorf("updating vendor: %w", err)
-	}
-
-	return &v, nil
+	return nil, ErrVendorReadOnly
 }
 
 func DeactivateVendor(ctx context.Context, pool *pgxpool.Pool, vendorID string) (*Vendor, error) {
-	inactive := "Inactive"
-	return UpdateVendor(ctx, pool, vendorID, UpdateVendorInput{
-		Status: &inactive,
-	})
+	return nil, ErrVendorReadOnly
 }

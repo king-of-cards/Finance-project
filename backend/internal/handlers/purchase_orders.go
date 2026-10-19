@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -20,26 +21,84 @@ func NewPurchaseOrderHandler(pool *pgxpool.Pool) *PurchaseOrderHandler {
 	return &PurchaseOrderHandler{Pool: pool}
 }
 
+// A "purchase order" is now one purchase_data row. Status is derived:
+// "Linked" (has a sales_id) or "Unlinked".
 var validPOStatuses = map[string]bool{
-	"PO Raised": true, "Waiting for Vendor": true, "Received": true, "Verified": true,
-	"Pending Approval": true, "Approved": true, "Paid": true, "Rejected": true,
-	"Cancelled": true, "Hold": true,
+	"Linked": true, "Unlinked": true,
 }
 
-var validPaymentStatuses = map[string]bool{
-	"Unpaid": true, "Payment Ready": true, "Paid": true,
+const poDateLayout = "2006-01-02"
+
+// ---------- helpers ----------
+
+func parsePOID(c *gin.Context) (int, bool) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id < 1 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "id must be a positive number"})
+		return 0, false
+	}
+	return id, true
 }
 
-func (h *PurchaseOrderHandler) GetPurchaseOrders(c *gin.Context) {
+// poNormalizeDate turns "" into nil and validates YYYY-MM-DD.
+func poNormalizeDate(s *string) (*string, error) {
+	if s == nil || *s == "" {
+		return nil, nil
+	}
+	if _, err := time.Parse(poDateLayout, *s); err != nil {
+		return nil, fmt.Errorf("invalid date %q, expected YYYY-MM-DD", *s)
+	}
+	return s, nil
+}
+
+func poBuildFilters(c *gin.Context) (db.PurchaseOrderFilters, bool) {
 	status := c.Query("status")
 	if status != "" && !validPOStatuses[status] {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid status value"})
-		return
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid status value (use Linked or Unlinked)"})
+		return db.PurchaseOrderFilters{}, false
 	}
 
-	paymentStatus := c.Query("paymentStatus")
-	if paymentStatus != "" && !validPaymentStatuses[paymentStatus] {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid paymentStatus value"})
+	from, to := c.Query("from"), c.Query("to")
+	for _, d := range []string{from, to} {
+		if d == "" {
+			continue
+		}
+		if _, err := time.Parse(poDateLayout, d); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "from/to must be YYYY-MM-DD"})
+			return db.PurchaseOrderFilters{}, false
+		}
+	}
+
+	// "vendorId" is the supplier name (vendor_id == name in this app).
+	return db.PurchaseOrderFilters{
+		Status:   status,
+		VendorID: c.Query("vendorId"),
+		From:     from,
+		To:       to,
+		Search:   c.Query("search"),
+	}, true
+}
+
+func writePOError(c *gin.Context, err error, fallback string) {
+	switch {
+	case errors.Is(err, db.ErrPurchaseOrderNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": "purchase order not found"})
+	case errors.Is(err, db.ErrSupplierRequired):
+		c.JSON(http.StatusBadRequest, gin.H{"error": "supplier_name is required"})
+	case errors.Is(err, db.ErrSalesRecordNotFound):
+		c.JSON(http.StatusBadRequest, gin.H{"error": "linked sales record (sales_id) does not exist"})
+	case errors.Is(err, db.ErrDuplicatePurchase):
+		c.JSON(http.StatusConflict, gin.H{"error": "an identical purchase row already exists"})
+	default:
+		c.JSON(http.StatusInternalServerError, gin.H{"error": fallback})
+	}
+}
+
+// ---------- list / export / detail ----------
+
+func (h *PurchaseOrderHandler) GetPurchaseOrders(c *gin.Context) {
+	filters, ok := poBuildFilters(c)
+	if !ok {
 		return
 	}
 
@@ -49,7 +108,6 @@ func (h *PurchaseOrderHandler) GetPurchaseOrders(c *gin.Context) {
 			page = parsed
 		}
 	}
-
 	limit := 10
 	if l := c.Query("limit"); l != "" {
 		if parsed, err := strconv.Atoi(l); err == nil && parsed >= 1 && parsed <= 100 {
@@ -57,44 +115,18 @@ func (h *PurchaseOrderHandler) GetPurchaseOrders(c *gin.Context) {
 		}
 	}
 
-	filters := db.PurchaseOrderFilters{
-		Status:        status,
-		PaymentStatus: paymentStatus,
-		VendorID:      c.Query("vendorId"),
-		From:          c.Query("from"),
-		To:            c.Query("to"),
-		Search:        c.Query("search"),
-	}
-
 	result, err := db.GetPurchaseOrders(c.Request.Context(), h.Pool, filters, page, limit)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "fail   to fetch purchase orders"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch purchase orders"})
 		return
 	}
-
 	c.JSON(http.StatusOK, result)
 }
 
 func (h *PurchaseOrderHandler) ExportPurchaseOrders(c *gin.Context) {
-	status := c.Query("status")
-	if status != "" && !validPOStatuses[status] {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid status value"})
+	filters, ok := poBuildFilters(c)
+	if !ok {
 		return
-	}
-
-	paymentStatus := c.Query("paymentStatus")
-	if paymentStatus != "" && !validPaymentStatuses[paymentStatus] {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid paymentStatus value"})
-		return
-	}
-
-	filters := db.PurchaseOrderFilters{
-		Status:        status,
-		PaymentStatus: paymentStatus,
-		VendorID:      c.Query("vendorId"),
-		From:          c.Query("from"),
-		To:            c.Query("to"),
-		Search:        c.Query("search"),
 	}
 
 	filename := fmt.Sprintf("purchase_orders_%s.csv", time.Now().Format("20060102_150405"))
@@ -108,44 +140,39 @@ func (h *PurchaseOrderHandler) ExportPurchaseOrders(c *gin.Context) {
 }
 
 func (h *PurchaseOrderHandler) GetPurchaseOrderDetail(c *gin.Context) {
-	poNumber := c.Param("id")
-
-	detail, err := db.GetPurchaseOrderDetail(c.Request.Context(), h.Pool, poNumber)
-	if err != nil {
-		if err == db.ErrPurchaseOrderNotFound {
-			c.JSON(http.StatusNotFound, gin.H{"error": "purchase order not found"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch purchase order detail"})
+	id, ok := parsePOID(c)
+	if !ok {
 		return
 	}
 
+	detail, err := db.GetPurchaseOrderDetail(c.Request.Context(), h.Pool, id)
+	if err != nil {
+		writePOError(c, err, "failed to fetch purchase order detail")
+		return
+	}
 	c.JSON(http.StatusOK, detail)
 }
 
-type createChargeRequest struct {
-	ChargeTypeID string  `json:"charge_type_id" binding:"required"`
-	RatePerPiece float64 `json:"rate_per_piece"`
-}
-
-type createSKURequest struct {
-	SKUCode             *string               `json:"sku_code"`
-	ProductName         string                `json:"product_name" binding:"required"`
-	Quantity            int                   `json:"quantity" binding:"required,gt=0"`
-	RatePerUnit         float64               `json:"rate_per_unit" binding:"required,gte=0"`
-	PackagingFlat       float64               `json:"packaging_flat"`
-	SellingPricePerUnit float64               `json:"selling_price_per_unit"`
-	Charges             []createChargeRequest `json:"charges"`
-}
+// ---------- create ----------
 
 type createPurchaseOrderRequest struct {
-	CustomerOrderNo      string             `json:"customer_order_no" binding:"required"`
-	VendorID             string             `json:"vendor_id" binding:"required"`
-	GSTPct               float64            `json:"gst_pct"`
-	OrderedDate          *string            `json:"ordered_date"`
-	ExpectedDeliveryDate *string            `json:"expected_delivery_date"`
-	Remarks              *string            `json:"remarks"`
-	SKUs                 []createSKURequest `json:"skus" binding:"required,min=1"`
+	SalesID         *int     `json:"sales_id"`
+	SupplierName    string   `json:"supplier_name" binding:"required"`
+	Region          *string  `json:"region"`
+	InvoiceNo       *string  `json:"invoice_no"`
+	InvoiceDate     *string  `json:"invoice_date"`
+	VendorCode      *string  `json:"vendor_code"`
+	Qty             *int     `json:"qty" binding:"omitempty,gte=0"`
+	CostPrice       *float64 `json:"cost_price" binding:"omitempty,gte=0"`
+	OtherCharges    *float64 `json:"other_charges"`
+	GSTPct          *float64 `json:"gst_pct" binding:"omitempty,gte=0"`
+	TransporterName *string  `json:"transporter_name"`
+	Remarks         *string  `json:"remarks"`
+	// Optional overrides; when omitted they are computed from qty/cost/GST.
+	TotalCost    *float64 `json:"total_cost"`
+	TotalExclGST *float64 `json:"total_excl_gst"`
+	TotalInclGST *float64 `json:"total_incl_gst"`
+	TotalAmount  *float64 `json:"total_amount"`
 }
 
 func (h *PurchaseOrderHandler) CreatePurchaseOrder(c *gin.Context) {
@@ -155,83 +182,64 @@ func (h *PurchaseOrderHandler) CreatePurchaseOrder(c *gin.Context) {
 		return
 	}
 
-	userIDVal, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "not authenticated"})
+	invoiceDate, err := poNormalizeDate(req.InvoiceDate)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
-	}
-	createdBy := userIDVal.(string)
-
-	var skus []db.CreateSKUInput
-	for _, s := range req.SKUs {
-		var charges []db.CreateChargeInput
-		for _, ch := range s.Charges {
-			charges = append(charges, db.CreateChargeInput{
-				ChargeTypeID: ch.ChargeTypeID,
-				RatePerPiece: ch.RatePerPiece,
-			})
-		}
-		skus = append(skus, db.CreateSKUInput{
-			SKUCode:             s.SKUCode,
-			ProductName:         s.ProductName,
-			Quantity:            s.Quantity,
-			RatePerUnit:         s.RatePerUnit,
-			PackagingFlat:       s.PackagingFlat,
-			SellingPricePerUnit: s.SellingPricePerUnit,
-			Charges:             charges,
-		})
 	}
 
 	result, err := db.CreatePurchaseOrder(c.Request.Context(), h.Pool, db.CreatePurchaseOrderInput{
-		CustomerOrderNo:      req.CustomerOrderNo,
-		VendorID:             req.VendorID,
-		CreatedBy:            createdBy,
-		GSTPct:               req.GSTPct,
-		OrderedDate:          req.OrderedDate,
-		ExpectedDeliveryDate: req.ExpectedDeliveryDate,
-		Remarks:              req.Remarks,
-		SKUs:                 skus,
+		SalesID:         req.SalesID,
+		SupplierName:    req.SupplierName,
+		Region:          req.Region,
+		InvoiceNo:       req.InvoiceNo,
+		InvoiceDate:     invoiceDate,
+		VendorCode:      req.VendorCode,
+		Qty:             req.Qty,
+		CostPrice:       req.CostPrice,
+		OtherCharges:    req.OtherCharges,
+		GSTPct:          req.GSTPct,
+		TransporterName: req.TransporterName,
+		Remarks:         req.Remarks,
+		TotalCost:       req.TotalCost,
+		TotalExclGST:    req.TotalExclGST,
+		TotalInclGST:    req.TotalInclGST,
+		TotalAmount:     req.TotalAmount,
 	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create purchase order"})
+		writePOError(c, err, "failed to create purchase order")
 		return
 	}
-
 	c.JSON(http.StatusCreated, result)
 }
 
-type updateChargeRequest struct {
-	ChargeID     *int64   `json:"charge_id"`
-	ChargeTypeID *string  `json:"charge_type_id"`
-	RatePerPiece *float64 `json:"rate_per_piece"`
-}
-
-type updateSKURequest struct {
-	LineItemID          *int64                `json:"line_item_id"`
-	SKUCode             *string               `json:"sku_code"`
-	ProductName         *string               `json:"product_name"`
-	Quantity            *int                  `json:"quantity"`
-	RatePerUnit         *float64              `json:"rate_per_unit"`
-	PackagingFlat       *float64              `json:"packaging_flat"`
-	SellingPricePerUnit *float64              `json:"selling_price_per_unit"`
-	Charges             []updateChargeRequest `json:"charges"`
-}
+// ---------- update ----------
 
 type updatePurchaseOrderRequest struct {
-	PONumber             *string            `json:"po_number"`
-	CustomerOrderNo      *string            `json:"customer_order_no"`
-	VendorID             *string            `json:"vendor_id"`
-	Status               *string            `json:"status"`
-	PaymentStatus        *string            `json:"payment_status"`
-	GSTPct               *float64           `json:"gst_pct"`
-	OrderedDate          *string            `json:"ordered_date"`
-	ExpectedDeliveryDate *string            `json:"expected_delivery_date"`
-	Remarks              *string            `json:"remarks"`
-	SKUs                 []updateSKURequest `json:"skus"`
+	SalesID         *int     `json:"sales_id"`
+	UnlinkSales     bool     `json:"unlink_sales"`
+	SupplierName    *string  `json:"supplier_name"`
+	Region          *string  `json:"region"`
+	InvoiceNo       *string  `json:"invoice_no"`
+	InvoiceDate     *string  `json:"invoice_date"`
+	VendorCode      *string  `json:"vendor_code"`
+	Qty             *int     `json:"qty" binding:"omitempty,gte=0"`
+	CostPrice       *float64 `json:"cost_price" binding:"omitempty,gte=0"`
+	OtherCharges    *float64 `json:"other_charges"`
+	GSTPct          *float64 `json:"gst_pct" binding:"omitempty,gte=0"`
+	TransporterName *string  `json:"transporter_name"`
+	Remarks         *string  `json:"remarks"`
+	TotalCost       *float64 `json:"total_cost"`
+	TotalExclGST    *float64 `json:"total_excl_gst"`
+	TotalInclGST    *float64 `json:"total_incl_gst"`
+	TotalAmount     *float64 `json:"total_amount"`
 }
 
 func (h *PurchaseOrderHandler) UpdatePurchaseOrder(c *gin.Context) {
-	poNumber := c.Param("id")
+	id, ok := parsePOID(c)
+	if !ok {
+		return
+	}
 
 	var req updatePurchaseOrderRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -239,113 +247,74 @@ func (h *PurchaseOrderHandler) UpdatePurchaseOrder(c *gin.Context) {
 		return
 	}
 
-	if req.Status != nil && !validPOStatuses[*req.Status] {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid status value"})
-		return
-	}
-	if req.PaymentStatus != nil && !validPaymentStatuses[*req.PaymentStatus] {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid paymentStatus value"})
+	invoiceDate, err := poNormalizeDate(req.InvoiceDate)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
-	var skus []db.UpdateSKUInput
-	for _, s := range req.SKUs {
-		var charges []db.UpdateChargeInput
-		for _, ch := range s.Charges {
-			charges = append(charges, db.UpdateChargeInput{
-				ChargeID:     ch.ChargeID,
-				ChargeTypeID: ch.ChargeTypeID,
-				RatePerPiece: ch.RatePerPiece,
-			})
-		}
-		skus = append(skus, db.UpdateSKUInput{
-			LineItemID:          s.LineItemID,
-			SKUCode:             s.SKUCode,
-			ProductName:         s.ProductName,
-			Quantity:            s.Quantity,
-			RatePerUnit:         s.RatePerUnit,
-			PackagingFlat:       s.PackagingFlat,
-			SellingPricePerUnit: s.SellingPricePerUnit,
-			Charges:             charges,
-		})
-	}
-
-	result, err := db.UpdatePurchaseOrder(c.Request.Context(), h.Pool, poNumber, db.UpdatePurchaseOrderInput{
-		NewPONumber:          req.PONumber,
-		CustomerOrderNo:      req.CustomerOrderNo,
-		VendorID:             req.VendorID,
-		Status:               req.Status,
-		PaymentStatus:        req.PaymentStatus,
-		GSTPct:               req.GSTPct,
-		OrderedDate:          req.OrderedDate,
-		ExpectedDeliveryDate: req.ExpectedDeliveryDate,
-		Remarks:              req.Remarks,
-		SKUs:                 skus,
+	result, err := db.UpdatePurchaseOrder(c.Request.Context(), h.Pool, id, db.UpdatePurchaseOrderInput{
+		SalesID:         req.SalesID,
+		UnlinkSales:     req.UnlinkSales,
+		SupplierName:    req.SupplierName,
+		Region:          req.Region,
+		InvoiceNo:       req.InvoiceNo,
+		InvoiceDate:     invoiceDate,
+		VendorCode:      req.VendorCode,
+		Qty:             req.Qty,
+		CostPrice:       req.CostPrice,
+		OtherCharges:    req.OtherCharges,
+		GSTPct:          req.GSTPct,
+		TransporterName: req.TransporterName,
+		Remarks:         req.Remarks,
+		TotalCost:       req.TotalCost,
+		TotalExclGST:    req.TotalExclGST,
+		TotalInclGST:    req.TotalInclGST,
+		TotalAmount:     req.TotalAmount,
 	})
 	if err != nil {
-		if err == db.ErrPurchaseOrderNotFound {
-			c.JSON(http.StatusNotFound, gin.H{"error": "purchase order not found"})
-			return
-		}
-		if err == db.ErrPONumberAlreadyExists {
-			c.JSON(http.StatusConflict, gin.H{"error": "po_number already in use"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update purchase order"})
+		writePOError(c, err, "failed to update purchase order")
 		return
 	}
-
 	c.JSON(http.StatusOK, result)
 }
 
+// CancelPurchaseOrder keeps its old name so the router doesn't change.
+// There is no status column any more, so this permanently deletes the row.
 func (h *PurchaseOrderHandler) CancelPurchaseOrder(c *gin.Context) {
-	poNumber := c.Param("id")
-
-	result, err := db.CancelPurchaseOrder(c.Request.Context(), h.Pool, poNumber)
-	if err != nil {
-		if err == db.ErrPurchaseOrderNotFound {
-			c.JSON(http.StatusNotFound, gin.H{"error": "purchase order not found"})
-			return
-		}
-		if err == db.ErrPurchaseOrderLocked {
-			c.JSON(http.StatusConflict, gin.H{"error": "purchase order is locked and cannot be deleted"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to cancel purchase order"})
+	id, ok := parsePOID(c)
+	if !ok {
 		return
 	}
 
-	c.JSON(http.StatusOK, result)
+	if err := db.DeletePurchaseOrder(c.Request.Context(), h.Pool, id); err != nil {
+		writePOError(c, err, "failed to delete purchase order")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"deleted": true, "id": id})
 }
 
-// func (h *PurchaseOrderHandler) getPurchaseOrderStatusHistory(c *gin.Context) {
-// 	poNumber := c.Param("id")
+// ---------- workflow endpoints: not supported by the new tables ----------
+// Kept as stubs so the existing routes still compile. They return 501.
+// Delete these methods AND their route lines whenever you like.
 
-// 	history, err := db.GetPurchaseOrderStatusHistory(c.Request.Context(), h.Pool, poNumber)
-// 	if err != nil {
-// 		if err == db.ErrPurchaseOrderNotFound {
-// 			c.JSON(http.StatusNotFound, gin.H{"error": "failed to fetch status history"})
-// 			return
-// 		}
-// 	}
-// 	c.JSON(http.StatusOK, gin.H{"history": history})
-// }
+func poNotSupported(c *gin.Context) {
+	c.JSON(http.StatusNotImplemented, gin.H{
+		"error": "not supported: purchase_data has no approval/status/payment workflow",
+	})
+}
 
 func (h *PurchaseOrderHandler) GetPurchaseOrderStatusHistory(c *gin.Context) {
-	poNumber := c.Param("id")
-
-	history, err := db.GetPurchaseOrderStatusHistory(c.Request.Context(), h.Pool, poNumber)
-	if err != nil {
-		if err == db.ErrPurchaseOrderNotFound {
-			c.JSON(http.StatusNotFound, gin.H{"error": "purchase order not found"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch status history"})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{"history": history})
+	// Frontend-friendly: empty history instead of an error.
+	c.JSON(http.StatusOK, gin.H{"history": []any{}})
 }
+func (h *PurchaseOrderHandler) ApprovePurchaseOrder(c *gin.Context)        { poNotSupported(c) }
+func (h *PurchaseOrderHandler) RejectPurchaseOrder(c *gin.Context)         { poNotSupported(c) }
+func (h *PurchaseOrderHandler) HoldPurchaseOrder(c *gin.Context)           { poNotSupported(c) }
+func (h *PurchaseOrderHandler) RequestChangesPurchaseOrder(c *gin.Context) { poNotSupported(c) }
+func (h *PurchaseOrderHandler) MarkPaidPurchaseOrder(c *gin.Context)       { poNotSupported(c) }
+
+// ---------- kept in case other handlers still use them ----------
 
 func requireApproverRole(c *gin.Context) (string, bool) {
 	userIDVal, exists := c.Get("user_id")
@@ -359,7 +328,8 @@ func requireApproverRole(c *gin.Context) (string, bool) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "only approvers can perform this action"})
 		return "", false
 	}
-	return userIDVal.(string), true
+	userID, _ := userIDVal.(string)
+	return userID, true
 }
 
 type approveRequest struct {
@@ -367,134 +337,10 @@ type approveRequest struct {
 	Comment             *string `json:"comment"`
 }
 
-func (h *PurchaseOrderHandler) ApprovePurchaseOrder(c *gin.Context) {
-	userID, ok := requireApproverRole(c)
-	if !ok {
-		return
-	}
-	poNumber := c.Param("id")
-
-	var req approveRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
-		return
-	}
-
-	result, err := db.ApprovePurchaseOrder(c.Request.Context(), h.Pool, poNumber, req.VerifiedLineItemIds, req.Comment, userID)
-	if err != nil {
-		switch err {
-		case db.ErrPurchaseOrderNotFound:
-			c.JSON(http.StatusNotFound, gin.H{"error": "purchase order not found"})
-		case db.ErrLineItemsNotFullyVerified:
-			c.JSON(http.StatusBadRequest, gin.H{"error": "all line items must be verified before approval"})
-		default:
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to approve purchase order"})
-		}
-		return
-	}
-
-	c.JSON(http.StatusOK, result)
-}
-
 type reasonRequest struct {
 	Reason string `json:"reason" binding:"required"`
 }
 
-func (h *PurchaseOrderHandler) RejectPurchaseOrder(c *gin.Context) {
-	userID, ok := requireApproverRole(c)
-	if !ok {
-		return
-	}
-	poNumber := c.Param("id")
-
-	var req reasonRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "reason is required"})
-		return
-	}
-
-	result, err := db.RejectPurchaseOrder(c.Request.Context(), h.Pool, poNumber, req.Reason, userID)
-	if err != nil {
-		if err == db.ErrPurchaseOrderNotFound {
-			c.JSON(http.StatusNotFound, gin.H{"error": "purchase order not found"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to reject purchase order"})
-		return
-	}
-
-	c.JSON(http.StatusOK, result)
-}
-
 type commentRequest struct {
 	Comment *string `json:"comment"`
-}
-
-func (h *PurchaseOrderHandler) HoldPurchaseOrder(c *gin.Context) {
-	userID, ok := requireApproverRole(c)
-	if !ok {
-		return
-	}
-	poNumber := c.Param("id")
-
-	var req commentRequest
-	_ = c.ShouldBindJSON(&req) // comment is optional, ignore bind errors on empty body
-
-	result, err := db.HoldPurchaseOrder(c.Request.Context(), h.Pool, poNumber, userID, req.Comment)
-	if err != nil {
-		if err == db.ErrPurchaseOrderNotFound {
-			c.JSON(http.StatusNotFound, gin.H{"error": "purchase order not found"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to hold purchase order"})
-		return
-	}
-
-	c.JSON(http.StatusOK, result)
-}
-
-func (h *PurchaseOrderHandler) RequestChangesPurchaseOrder(c *gin.Context) {
-	userID, ok := requireApproverRole(c)
-	if !ok {
-		return
-	}
-	poNumber := c.Param("id")
-
-	var req commentRequest
-	_ = c.ShouldBindJSON(&req)
-
-	result, err := db.RequestChangesPurchaseOrder(c.Request.Context(), h.Pool, poNumber, userID, req.Comment)
-	if err != nil {
-		if err == db.ErrPurchaseOrderNotFound {
-			c.JSON(http.StatusNotFound, gin.H{"error": "purchase order not found"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to request changes"})
-		return
-	}
-
-	c.JSON(http.StatusOK, result)
-}
-
-func (h *PurchaseOrderHandler) MarkPaidPurchaseOrder(c *gin.Context) {
-	userID, ok := requireApproverRole(c)
-	if !ok {
-		return
-	}
-	poNumber := c.Param("id")
-
-	var req commentRequest
-	_ = c.ShouldBindJSON(&req)
-
-	result, err := db.MarkPaidPurchaseOrder(c.Request.Context(), h.Pool, poNumber, userID, req.Comment)
-	if err != nil {
-		if err == db.ErrPurchaseOrderNotFound {
-			c.JSON(http.StatusNotFound, gin.H{"error": "purchase order not found"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to mark purchase order as paid"})
-		return
-	}
-
-	c.JSON(http.StatusOK, result)
 }

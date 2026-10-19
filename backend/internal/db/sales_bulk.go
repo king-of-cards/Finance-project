@@ -37,7 +37,8 @@ const salesInsertSQL = `INSERT INTO sales_data
 	(supplier_name, region, branch, order_no, order_date, invoice_no, invoice_date,
 	 dealer_name, city, item_code, qty, selling_price, total_amt, discount, remarks,
 	 source_sheet, source_row)
-	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+	ON CONFLICT DO NOTHING`
 
 type salesUploadRow struct {
 	line int

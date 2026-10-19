@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -14,55 +15,139 @@ type ReportResult struct {
 	Rows    []ReportRow
 }
 
-var reportQueries = map[string]struct {
-	Headers []string
-	SQL     string
-}{
+// NOTE: PurchaseOrderFilters is assumed to already exist in your package with
+// string fields VendorID, From, To. Now:
+//   VendorID -> matches supplier_name (exact text, e.g. "Aakarshak Cards")
+//   From/To  -> filter on order_date (sales-based reports)
+//               or invoice_date (purchase-based reports: gst, procurement)
+
+// purchase_data can have several rows per sales_id, so it is pre-aggregated
+// to one row per sale before joining. This prevents double counting.
+const purchaseAgg = `(SELECT sales_id,
+		SUM(qty)          AS qty,
+		SUM(total_cost)   AS cost,
+		SUM(total_amount) AS total
+	FROM purchase_data
+	WHERE sales_id IS NOT NULL
+	GROUP BY sales_id) p`
+
+type reportSpec struct {
+	Headers  []string
+	SQL      string // %s = WHERE clause
+	Alias    string // table alias used for filters ("s" = sales_data, "p" = purchase_data)
+	DateCol  string // column used for From/To filter
+	BaseCond string // always-applied condition (cleans junk rows)
+}
+
+var reportQueries = map[string]reportSpec{
 	"daily": {
-		Headers: []string{"Date", "Order Count", "Total Landing Cost"},
-		SQL: `SELECT ordered_date::text, COUNT(*)::text, COALESCE(SUM(landing_cost),0)::text
-		      FROM finance_purchase_orders %s GROUP BY ordered_date ORDER BY ordered_date`,
+		Headers: []string{"Date", "Order Count", "Total Qty", "Sales Amount", "Purchase Cost"},
+		Alias:   "s", DateCol: "order_date", BaseCond: "s.order_date IS NOT NULL",
+		SQL: `SELECT s.order_date::text,
+		             COUNT(DISTINCT s.order_no)::text,
+		             COALESCE(SUM(s.qty),0)::text,
+		             COALESCE(SUM(s.total_amt),0)::text,
+		             COALESCE(SUM(p.total),0)::text
+		      FROM sales_data s LEFT JOIN ` + purchaseAgg + ` ON p.sales_id = s.id
+		      %s GROUP BY s.order_date ORDER BY s.order_date`,
 	},
 	"weekly": {
-		Headers: []string{"Week Starting", "Order Count", "Total Landing Cost"},
-		SQL: `SELECT DATE_TRUNC('week', ordered_date)::date::text, COUNT(*)::text, COALESCE(SUM(landing_cost),0)::text
-		      FROM finance_purchase_orders %s GROUP BY 1 ORDER BY 1`,
+		Headers: []string{"Week Starting", "Order Count", "Total Qty", "Sales Amount", "Purchase Cost"},
+		Alias:   "s", DateCol: "order_date", BaseCond: "s.order_date IS NOT NULL",
+		SQL: `SELECT DATE_TRUNC('week', s.order_date)::date::text,
+		             COUNT(DISTINCT s.order_no)::text,
+		             COALESCE(SUM(s.qty),0)::text,
+		             COALESCE(SUM(s.total_amt),0)::text,
+		             COALESCE(SUM(p.total),0)::text
+		      FROM sales_data s LEFT JOIN ` + purchaseAgg + ` ON p.sales_id = s.id
+		      %s GROUP BY 1 ORDER BY 1`,
 	},
 	"monthly": {
-		Headers: []string{"Month", "Order Count", "Total Landing Cost"},
-		SQL: `SELECT TO_CHAR(ordered_date,'YYYY-MM'), COUNT(*)::text, COALESCE(SUM(landing_cost),0)::text
-		      FROM finance_purchase_orders %s GROUP BY 1 ORDER BY 1`,
+		Headers: []string{"Month", "Order Count", "Total Qty", "Sales Amount", "Purchase Cost"},
+		Alias:   "s", DateCol: "order_date", BaseCond: "s.order_date IS NOT NULL",
+		SQL: `SELECT TO_CHAR(s.order_date,'YYYY-MM'),
+		             COUNT(DISTINCT s.order_no)::text,
+		             COALESCE(SUM(s.qty),0)::text,
+		             COALESCE(SUM(s.total_amt),0)::text,
+		             COALESCE(SUM(p.total),0)::text
+		      FROM sales_data s LEFT JOIN ` + purchaseAgg + ` ON p.sales_id = s.id
+		      %s GROUP BY 1 ORDER BY 1`,
 	},
+	// "vendor" key kept so your frontend doesn't break; it is now per supplier.
 	"vendor": {
-		Headers: []string{"Vendor", "Order Count", "Total Spend", "Avg Margin %"},
-		SQL: `SELECT v.name, COUNT(po.po_number)::text, COALESCE(SUM(po.landing_cost),0)::text, COALESCE(AVG(po.gross_margin_pct),0)::text
-		      FROM finance_vendors v LEFT JOIN finance_purchase_orders po ON po.vendor_id = v.vendor_id %s GROUP BY v.name ORDER BY v.name`,
+		Headers: []string{"Supplier", "Order Count", "Total Sales", "Total Purchase Cost", "Avg Discount %", "Margin %"},
+		Alias:   "s", DateCol: "order_date", BaseCond: "s.order_date IS NOT NULL",
+		SQL: `SELECT s.supplier_name,
+		             COUNT(DISTINCT s.order_no)::text,
+		             COALESCE(SUM(s.total_amt),0)::text,
+		             COALESCE(SUM(p.total),0)::text,
+		             COALESCE(ROUND(AVG(s.discount)*100,2),0)::text,
+		             COALESCE(ROUND(
+		                (SUM(s.total_amt) FILTER (WHERE p.sales_id IS NOT NULL) - SUM(p.total))
+		                / NULLIF(SUM(s.total_amt) FILTER (WHERE p.sales_id IS NOT NULL),0) * 100, 2),0)::text
+		      FROM sales_data s LEFT JOIN ` + purchaseAgg + ` ON p.sales_id = s.id
+		      %s GROUP BY s.supplier_name ORDER BY s.supplier_name`,
 	},
+	// Only sales that are linked to a purchase row (sales_id) have a real margin.
 	"margin": {
-		Headers: []string{"PO Number", "Vendor", "Landing Cost", "Selling Total", "Gross Profit", "Margin %"},
-		SQL: `SELECT po.po_number, v.name, po.landing_cost::text, po.selling_total::text, po.gross_profit::text, po.gross_margin_pct::text
-		      FROM finance_purchase_orders po JOIN finance_vendors v ON v.vendor_id = po.vendor_id %s ORDER BY po.ordered_date DESC`,
+		Headers: []string{"Order No", "Supplier", "Item Code", "Qty", "Selling Total", "Purchase Cost", "Gross Profit", "Margin %"},
+		Alias:   "s", DateCol: "order_date", BaseCond: "s.order_date IS NOT NULL",
+		SQL: `SELECT COALESCE(s.order_no,''), s.supplier_name, COALESCE(s.item_code,''),
+		             COALESCE(s.qty,0)::text,
+		             COALESCE(s.total_amt,0)::text,
+		             COALESCE(p.total,0)::text,
+		             (COALESCE(s.total_amt,0) - COALESCE(p.total,0))::text,
+		             COALESCE(ROUND((s.total_amt - p.total) / NULLIF(s.total_amt,0) * 100, 2),0)::text
+		      FROM sales_data s JOIN ` + purchaseAgg + ` ON p.sales_id = s.id
+		      %s ORDER BY s.order_date DESC, s.id DESC`,
 	},
+	// Pure purchase_data report: GST derived from total_incl_gst - total_excl_gst.
 	"gst": {
-		Headers: []string{"PO Number", "Vendor", "Base Total", "GST %", "GST Amount", "Landing Cost"},
-		SQL: `SELECT po.po_number, v.name, po.base_total::text, po.gst_pct::text, po.gst_amount::text, po.landing_cost::text
-		      FROM finance_purchase_orders po JOIN finance_vendors v ON v.vendor_id = po.vendor_id %s ORDER BY po.gst_pct, po.ordered_date DESC`,
+		Headers: []string{"Invoice No", "Supplier", "Invoice Date", "Base Total", "GST %", "GST Amount", "Total incl. GST"},
+		Alias:   "p", DateCol: "invoice_date", BaseCond: "p.total_excl_gst IS NOT NULL",
+		SQL: `SELECT COALESCE(p.invoice_no,''), p.supplier_name, COALESCE(p.invoice_date::text,''),
+		             p.total_excl_gst::text,
+		             COALESCE(ROUND((p.total_incl_gst - p.total_excl_gst) / NULLIF(p.total_excl_gst,0) * 100, 2),0)::text,
+		             COALESCE(p.total_incl_gst - p.total_excl_gst,0)::text,
+		             COALESCE(p.total_incl_gst,0)::text
+		      FROM purchase_data p
+		      %s ORDER BY 5, p.invoice_date DESC`,
 	},
+	// No payment/due-date columns exist, so "payment" is now invoicing status of sales orders.
 	"payment": {
-		Headers: []string{"PO Number", "Vendor", "Payment Status", "Landing Cost", "Due Date"},
-		SQL: `SELECT po.po_number, v.name, po.payment_status, po.landing_cost::text, COALESCE(po.due_date::text,'')
-		      FROM finance_purchase_orders po JOIN finance_vendors v ON v.vendor_id = po.vendor_id
-		      %s ORDER BY po.due_date NULLS LAST`,
+		Headers: []string{"Order No", "Dealer", "Order Date", "Invoice No", "Invoice Date", "Amount", "Status"},
+		Alias:   "s", DateCol: "order_date", BaseCond: "s.order_no IS NOT NULL AND s.order_date IS NOT NULL",
+		SQL: `SELECT s.order_no, COALESCE(s.dealer_name,''), s.order_date::text,
+		             COALESCE(s.invoice_no,''), COALESCE(s.invoice_date::text,''),
+		             COALESCE(s.total_amt,0)::text,
+		             CASE WHEN s.invoice_no IS NULL OR s.invoice_no = '' THEN 'Pending Invoice' ELSE 'Invoiced' END
+		      FROM sales_data s
+		      %s ORDER BY (s.invoice_no IS NULL OR s.invoice_no = '') DESC, s.order_date DESC`,
 	},
 	"procurement": {
-		Headers: []string{"PO Number", "Vendor", "Total Qty", "Landing Cost", "Landing Cost/Unit"},
-		SQL: `SELECT po.po_number, v.name, po.total_qty::text, po.landing_cost::text, po.landing_cost_per_unit::text
-		      FROM finance_purchase_orders po JOIN finance_vendors v ON v.vendor_id = po.vendor_id %s ORDER BY po.ordered_date DESC`,
+		Headers: []string{"Invoice No", "Supplier", "Vendor Code", "Total Qty", "Total Cost", "Other Charges", "Total Amount", "Landing Cost/Unit"},
+		Alias:   "p", DateCol: "invoice_date", BaseCond: "p.qty IS NOT NULL",
+		SQL: `SELECT COALESCE(p.invoice_no,''), p.supplier_name, COALESCE(p.vendor_code,''),
+		             p.qty::text,
+		             COALESCE(p.total_cost,0)::text,
+		             COALESCE(p.other_charges,0)::text,
+		             COALESCE(p.total_amount,0)::text,
+		             COALESCE(ROUND(p.total_amount / NULLIF(p.qty,0), 4),0)::text
+		      FROM purchase_data p
+		      %s ORDER BY p.invoice_date DESC NULLS LAST, p.id DESC`,
 	},
+	// Per item: what we sold vs. what it cost to buy (via sales_id link).
 	"inventory-landing-cost": {
-		Headers: []string{"SKU", "Product Name", "Quantity", "Rate/Unit", "Packaging/Unit"},
-		SQL: `SELECT COALESCE(li.sku_code,''), li.product_name, li.quantity::text, li.rate_per_unit::text, li.packaging_flat::text
-		      FROM finance_order_line_items li JOIN finance_purchase_orders po ON po.po_number = li.po_number %s ORDER BY li.product_name`,
+		Headers: []string{"Item Code", "Sold Qty", "Avg Rate/Unit", "Purchased Qty", "Landing Cost/Unit"},
+		Alias:   "s", DateCol: "order_date",
+		BaseCond: "s.item_code IS NOT NULL AND s.item_code <> '' AND s.qty > 0",
+		SQL: `SELECT UPPER(TRIM(s.item_code)),
+		             SUM(s.qty)::text,
+		             COALESCE(ROUND(SUM(s.total_amt) / NULLIF(SUM(s.qty),0), 4),0)::text,
+		             COALESCE(SUM(p.qty),0)::text,
+		             COALESCE(ROUND(SUM(p.total) / NULLIF(SUM(p.qty),0), 4),0)::text
+		      FROM sales_data s LEFT JOIN ` + purchaseAgg + ` ON p.sales_id = s.id
+		      %s GROUP BY UPPER(TRIM(s.item_code)) ORDER BY 1`,
 	},
 }
 
@@ -72,33 +157,32 @@ func GetReport(ctx context.Context, pool *pgxpool.Pool, reportType string, filte
 		return nil, fmt.Errorf("unknown report type: %s", reportType)
 	}
 
-	whereClause := ""
 	var args []interface{}
-	argPos := 1
 	var conditions []string
+	argPos := 1
 
-	if filters.VendorID != "" {
-		conditions = append(conditions, fmt.Sprintf("po.vendor_id = $%d", argPos))
+	if spec.BaseCond != "" {
+		conditions = append(conditions, spec.BaseCond)
+	}
+	if filters.VendorID != "" { // now holds supplier_name
+		conditions = append(conditions, fmt.Sprintf("%s.supplier_name = $%d", spec.Alias, argPos))
 		args = append(args, filters.VendorID)
 		argPos++
 	}
 	if filters.From != "" {
-		conditions = append(conditions, fmt.Sprintf("po.ordered_date >= $%d", argPos))
+		conditions = append(conditions, fmt.Sprintf("%s.%s >= $%d::date", spec.Alias, spec.DateCol, argPos))
 		args = append(args, filters.From)
 		argPos++
 	}
 	if filters.To != "" {
-		conditions = append(conditions, fmt.Sprintf("po.ordered_date <= $%d", argPos))
+		conditions = append(conditions, fmt.Sprintf("%s.%s <= $%d::date", spec.Alias, spec.DateCol, argPos))
 		args = append(args, filters.To)
 		argPos++
 	}
 
-	if reportType == "payment" {
-		conditions = append(conditions, "po.payment_status = 'Paid'")
-	}
-
+	whereClause := ""
 	if len(conditions) > 0 {
-		whereClause = "WHERE " + joinAnd(conditions)
+		whereClause = "WHERE " + strings.Join(conditions, " AND ")
 	}
 
 	query := fmt.Sprintf(spec.SQL, whereClause)
@@ -138,15 +222,4 @@ func GetReport(ctx context.Context, pool *pgxpool.Pool, reportType string, filte
 	}
 
 	return result, nil
-}
-
-func joinAnd(parts []string) string {
-	out := ""
-	for i, p := range parts {
-		if i > 0 {
-			out += " AND "
-		}
-		out += p
-	}
-	return out
 }

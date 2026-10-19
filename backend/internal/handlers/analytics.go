@@ -18,10 +18,16 @@ func NewAnalyticsHandler(pool *pgxpool.Pool) *AnalyticsHandler {
 }
 
 func (h *AnalyticsHandler) GetOverview(c *gin.Context) {
-	filters := db.DashboardFilters{
-		VendorID: c.Query("vendorId"),
+	supplier := c.Query("supplier")
+	if supplier == "" {
+		supplier = c.Query("vendorId") // keeps the old frontend param working
+	}
+
+	filters := db.AnalyticsFilters{
 		From:     c.Query("from"),
 		To:       c.Query("to"),
+		Supplier: supplier,
+		Region:   c.Query("region"),
 	}
 
 	overview, err := db.GetAnalyticsOverview(c.Request.Context(), h.Pool, filters)

@@ -324,3 +324,4 @@ func dbRowError(line int, err error) *RowError {
 	}
 	return &RowError{Row: line, Message: "the database rejected this row: " + pgErr.Message}
 }
+

@@ -186,11 +186,42 @@ export default function VendorEntries() {
         pg++;
       } while (pg <= totalPages);
 
-      // 2. Columns: [header, value getter]
+      // 2. Helpers
       type R = Record<string, unknown>;
       const d = (x: unknown) => (x ? String(x).slice(0, 10) : "");
       const v = (x: unknown) => (x == null ? "" : (x as string | number));
+      const r2n = (x: number) => Math.round(x * 100) / 100;
+      const r2 = (x: number | null) => (x == null ? "" : r2n(x));
 
+      // 3. Cost of ONE card (one purchase row).
+      // A bill can cover several cards, and its Excl./Incl. GST totals can sit on only one row.
+      // So the GST rate is read from the whole bill, and every card pays its own share:
+      //   card cost = (total cost + other charges) x bill GST rate
+      const billKey = (pu: PurchaseRecord) => `${pu.supplier_name}|${pu.invoice_no ?? `id${pu.id}`}`;
+      const billRate = new Map<string, number>(); // incl / excl, used only as a fallback
+      const billExcl = new Map<string, number>(); // bill total excl. GST as entered
+      for (const { purchases } of all) {
+        for (const pu of purchases) {
+          const ex = pu.total_excl_gst;
+          const inc = pu.total_incl_gst;
+          if (ex != null && ex > 0) billExcl.set(billKey(pu), ex);
+          if (ex != null && inc != null && ex > 0) billRate.set(billKey(pu), inc / ex);
+        }
+      }
+
+      // Cost of one card, EXCLUDING GST = its own total cost + other charges.
+      const costOf = (pu: PurchaseRecord): number | null => {
+        if (pu.total_cost != null) return r2n(pu.total_cost + (pu.other_charges ?? 0));
+        if (pu.total_excl_gst != null) return pu.total_excl_gst;
+        const rate = billRate.get(billKey(pu));
+        if (rate != null) {
+          if (pu.total_amount != null) return r2n(pu.total_amount / rate);
+          if (pu.total_incl_gst != null) return r2n(pu.total_incl_gst / rate);
+        }
+        return null;
+      };
+
+      // 4. Columns: [header, value getter]
       const salesCols: [string, (r: R) => string | number][] = [
         ["ORDER NO", (r) => v(r.order_no)],
         ["ORDER DATE", (r) => d(r.order_date)],
@@ -233,62 +264,163 @@ export default function VendorEntries() {
         ["OTHER CHARGES", (r) => v(r.other_charges)],
         ["EXCL. GST", (r) => v(r.total_excl_gst)],
         ["INCL. GST", (r) => v(r.total_incl_gst)],
-        ["GST AMOUNT", (r) => v(gst(r)?.amount != null ? Math.round(gst(r)!.amount * 100) / 100 : null)],
-        ["GST %", (r) => v(gst(r)?.pct != null ? Math.round(gst(r)!.pct! * 100) / 100 : null)],
+        ["GST AMOUNT", (r) => v(gst(r)?.amount != null ? r2n(gst(r)!.amount) : null)],
+        ["GST %", (r) => v(gst(r)?.pct != null ? r2n(gst(r)!.pct!) : null)],
         ["TOTAL AMOUNT", (r) => v(r.total_amount)],
+        ["CARD COST (EXCL. GST)", (r) => v(costOf(r as unknown as PurchaseRecord))],
         ["SOURCE SHEET", (r) => v(r.source_sheet)],
         ["REMARKS", (r) => v(r.remarks)],
       ];
 
-      const pnlHead = ["SALES TOTAL", "PURCHASE COST", "PROFIT / LOSS", "MARGIN %"];
+      const pnlHead = ["ORDER SALES TOTAL", "ORDER PURCHASE COST (EXCL. GST)", "PROFIT / LOSS", "MARGIN %", "STATUS"];
 
-      // Same rule as the popup: cost = total amount, else incl. GST, else total cost
-      const costOf = (pu: PurchaseRecord) => pu.total_amount ?? pu.total_incl_gst ?? pu.total_cost;
-      const sumCost = (list: PurchaseRecord[]) => {
-        if (!list.length) return null;
-        let sum = 0;
-        for (const pu of list) {
+      // 5. Group sales lines by order. Lines with no order number (samples) go into one group.
+      type Group = { orderNo: string; noOrder: boolean; lines: OrderRow[] };
+      const groups = new Map<string, Group>();
+      for (const row of all) {
+        const noOrder = row.sale.order_no == null;
+        const k = noOrder ? `${row.sale.supplier_name}|NO-ORDER` : `${row.sale.supplier_name}|${row.sale.order_no}`;
+        const g = groups.get(k) ?? {
+          orderNo: noOrder ? "SAMPLES / NO ORDER" : String(row.sale.order_no),
+          noOrder,
+          lines: [],
+        };
+        g.lines.push(row);
+        groups.set(k, g);
+      }
+
+      const orderTotals = (g: Group) => {
+        const sales = g.lines.reduce((s, l) => s + (l.sale.total_amt ?? 0), 0);
+        const salesMissing = g.lines.some((l) => l.sale.total_amt == null);
+        const purchases = g.lines.flatMap((l) => l.purchases);
+        let cost = 0;
+        let costMissing = false;
+        for (const pu of purchases) {
           const c = costOf(pu);
-          if (c == null) return null;
-          sum += c;
+          if (c == null) costMissing = true;
+          else cost += c;
         }
-        return sum;
+        cost = r2n(cost);
+
+        let status = "OK";
+        if (g.noOrder) status = "Sample / no-order cost";
+        else if (purchases.length === 0) status = "No purchase linked";
+        else if (g.lines.some((l) => l.purchases.length === 0)) status = "Some cards have no purchase";
+        else if (costMissing) status = "Some purchases have no cost";
+        else if (salesMissing) status = "Sales total missing";
+
+        const ok = status === "OK";
+        const profit = ok ? r2n(sales - cost) : null;
+        const margin = ok && cost ? ((profit as number) / cost) * 100 : null;
+        const billCount = new Set(purchases.map((p) => billKey(p))).size;
+        return { sales: r2n(sales), cost, profit, margin, status, bills: billCount, cards: g.lines.length };
       };
 
-      // 3. Build rows
+      // Sheet 1: detail. Order totals appear once, on the first line of each order.
       const nS = salesCols.length;
       const nP = purchaseCols.length;
       const groupRow = [
         "SALES ORDER", ...Array(nS - 1).fill(""),
         "LINKED PURCHASE", ...Array(nP - 1).fill(""),
-        "PROFIT / LOSS (per order)", ...Array(pnlHead.length - 1).fill(""),
+        "PROFIT / LOSS (whole order)", ...Array(pnlHead.length - 1).fill(""),
       ];
       const aoa: (string | number)[][] = [
         groupRow,
         [...salesCols.map((c) => c[0]), ...purchaseCols.map((c) => c[0]), ...pnlHead],
       ];
 
-      const r2 = (x: number | null) => (x == null ? "" : Math.round(x * 100) / 100);
-
-      for (const { sale, purchases } of all) {
-        const saleCells = salesCols.map((c) => c[1](sale as unknown as R));
-        const cost = sumCost(purchases);
-        const revenue = sale.total_amt ?? null;
-        const profit = revenue != null && cost != null ? revenue - cost : null;
-        const margin = profit != null && revenue ? (profit / revenue) * 100 : null;
-
-        const list: (PurchaseRecord | null)[] = purchases.length ? purchases : [null];
-        list.forEach((pu, i) => {
-          const purchaseCells = pu
-            ? purchaseCols.map((c) => c[1](pu as unknown as R))
-            : ["No purchase linked", ...Array(nP - 1).fill("")];
-          // Order-level totals only on the FIRST line, so summing never double counts
-          const pnl = i === 0 ? [v(revenue), r2(cost), r2(profit), r2(margin)] : ["", "", "", ""];
-          aoa.push([...saleCells, ...purchaseCells, ...pnl]);
-        });
+      const summaries: { g: Group; t: ReturnType<typeof orderTotals> }[] = [];
+      for (const g of groups.values()) {
+        const t = orderTotals(g);
+        summaries.push({ g, t });
+        let first = true;
+        for (const { sale, purchases } of g.lines) {
+          const saleCells = salesCols.map((c) => c[1](sale as unknown as R));
+          const list: (PurchaseRecord | null)[] = purchases.length ? purchases : [null];
+          for (const pu of list) {
+            const purchaseCells = pu
+              ? purchaseCols.map((c) => c[1](pu as unknown as R))
+              : ["No purchase linked", ...Array(nP - 1).fill("")];
+            const pnl = first
+              ? [r2(t.sales), r2(t.cost), r2(t.profit), r2(t.margin), t.status]
+              : ["", "", "", "", ""];
+            first = false;
+            aoa.push([...saleCells, ...purchaseCells, ...pnl]);
+          }
+        }
       }
 
-      // 4. Write the sheet
+      // Sheet 2: one row per order, then the totals
+      const orderAoa: (string | number)[][] = [
+        ["ORDER NO", "SUPPLIER", "DEALER", "ORDER DATE", "CARDS (LINES)", "PURCHASE BILLS",
+         "SALES TOTAL", "PURCHASE COST (EXCL. GST)", "PROFIT / LOSS", "MARGIN %", "STATUS"],
+      ];
+      for (const { g, t } of summaries) {
+        const s0 = g.lines[0].sale;
+        orderAoa.push([
+          g.orderNo, s0.supplier_name, g.noOrder ? "" : v(s0.dealer_name), g.noOrder ? "" : d(s0.order_date),
+          t.cards, t.bills, r2(t.sales), r2(t.cost), r2(t.profit), r2(t.margin), t.status,
+        ]);
+      }
+
+      const done = summaries.filter((x) => x.t.status === "OK");
+      const samples = summaries.filter((x) => x.g.noOrder);
+      const left = summaries.filter((x) => x.t.status !== "OK" && !x.g.noOrder);
+      const totSales = done.reduce((s, x) => s + x.t.sales, 0);
+      const totCost = done.reduce((s, x) => s + x.t.cost, 0);
+      const totProfit = totSales - totCost;
+      const sampleCost = samples.reduce((s, x) => s + x.t.cost, 0);
+      const netProfit = totProfit - sampleCost;
+      const pctOf = (profit: number, cost: number) => (cost ? r2n((profit / cost) * 100) : "");
+
+      orderAoa.push(["", "", "", "", "", "", "", "", "", "", ""]);
+      orderAoa.push([
+        "TOTAL (orders with complete data)", "", "", "", "", "",
+        r2(totSales), r2(totCost), r2(totProfit), pctOf(totProfit, totCost), "",
+      ]);
+      orderAoa.push(["Sample / no-order cost", "", "", "", "", "", "", r2(sampleCost), r2(-sampleCost), "", ""]);
+      orderAoa.push([
+        "NET PROFIT (after sample cost)", "", "", "", "", "",
+        r2(totSales), r2(totCost + sampleCost), r2(netProfit), pctOf(netProfit, totCost + sampleCost), "",
+      ]);
+      if (left.length) {
+        orderAoa.push([`Orders left out (incomplete data): ${left.length}`, "", "", "", "", "", "", "", "", "", ""]);
+      }
+
+      // Sheet 3: one row per purchase bill (invoice)
+      const bills = new Map<
+        string,
+        { inv: string; date: string; supplier: string; rows: number; orders: Set<string>; cost: number; missing: boolean; entered: number | null }
+      >();
+      for (const { sale, purchases } of all) {
+        for (const pu of purchases) {
+          const k = billKey(pu);
+          const b = bills.get(k) ?? {
+            inv: String(pu.invoice_no ?? "—"), date: d(pu.invoice_date), supplier: pu.supplier_name,
+            rows: 0, orders: new Set<string>(), cost: 0, missing: false, entered: billExcl.get(k) ?? null,
+          };
+          b.rows += 1;
+          b.orders.add(sale.order_no == null ? "SAMPLES" : String(sale.order_no));
+          const c = costOf(pu);
+          if (c == null) b.missing = true;
+          else b.cost += c;
+          bills.set(k, b);
+        }
+      }
+      const billAoa: (string | number)[][] = [
+        ["INVOICE NO", "INVOICE DATE", "SUPPLIER", "CARDS (ROWS)", "ORDERS LINKED",
+         "BILL TOTAL (CARDS ADDED, EXCL. GST)", "BILL TOTAL AS ENTERED (EXCL. GST)", "CHECK"],
+      ];
+      bills.forEach((b) => {
+        const cost = r2n(b.cost);
+        let check = "OK";
+        if (b.missing) check = "Some rows have no cost";
+        else if (b.entered != null && Math.abs(cost - b.entered) > 1)
+          check = "Cards in this export do not add up to the bill total";
+        billAoa.push([b.inv, b.date, b.supplier, b.rows, b.orders.size, cost, r2(b.entered), check]);
+      });
+
+      // 6. Write the workbook
       const ws = XLSX.utils.aoa_to_sheet(aoa);
       ws["!merges"] = [
         { s: { r: 0, c: 0 }, e: { r: 0, c: nS - 1 } },
@@ -297,8 +429,15 @@ export default function VendorEntries() {
       ];
       ws["!cols"] = aoa[1].map(() => ({ wch: 16 }));
 
+      const ws2 = XLSX.utils.aoa_to_sheet(orderAoa);
+      ws2["!cols"] = orderAoa[0].map(() => ({ wch: 20 }));
+      const ws3 = XLSX.utils.aoa_to_sheet(billAoa);
+      ws3["!cols"] = billAoa[0].map(() => ({ wch: 22 }));
+
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, "Sales + Purchases");
+      XLSX.utils.book_append_sheet(wb, ws2, "Order Summary");
+      XLSX.utils.book_append_sheet(wb, ws3, "Purchase Bill Summary");
       XLSX.writeFile(wb, `vendor-entries-${new Date().toISOString().slice(0, 10)}.xlsx`);
     } catch (e) {
       setExportError(e instanceof Error ? e.message : "Export failed");

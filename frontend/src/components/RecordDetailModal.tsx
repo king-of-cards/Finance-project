@@ -15,8 +15,21 @@ import type {
   SalesRecord,
   SalesUpdate,
 } from "../api/salesPurchaseApi";
+import { purchaseCost as costOf, orderSummary, r2n, STATUS_NOTE } from "../utils/margin";
 
 /* ---------------- formatting ---------------- */
+
+// Cost of one purchase = total cost + other charges, excl. GST (same as the Excel export).
+function sumCost(list: PurchaseRecord[]): number | null {
+  if (list.length === 0) return null;
+  let sum = 0;
+  for (const p of list) {
+    const c = costOf(p);
+    if (c == null) return null;
+    sum += c;
+  }
+  return r2n(sum);
+}
 
 const currency = new Intl.NumberFormat("en-IN", {
   style: "currency",
@@ -40,16 +53,16 @@ const dateText = (v: string | null) =>
 const purchaseCost = (p: PurchaseRecord) => p.total_amount ?? p.total_incl_gst ?? p.total_cost;
 
 // Sum of cost over linked purchases. null if there are none or any cost is missing.
-function sumCost(list: PurchaseRecord[]): number | null {
-  if (list.length === 0) return null;
-  let sum = 0;
-  for (const p of list) {
-    const c = purchaseCost(p);
-    if (c == null) return null;
-    sum += c;
-  }
-  return sum;
-}
+// function sumCost(list: PurchaseRecord[]): number | null {
+//   if (list.length === 0) return null;
+//   let sum = 0;
+//   for (const p of list) {
+//     const c = purchaseCost(p);
+//     if (c == null) return null;
+//     sum += c;
+//   }
+//   return sum;
+// }
 
 // GST applied = (incl - excl) / excl
 function gstOf(p: PurchaseRecord) {
@@ -587,6 +600,7 @@ export default function RecordDetailModal(props: Props) {
   const [base, setBase] = useState<SalesRecord | PurchaseRecord>(props.record);
   const [sale, setSale] = useState<SalesRecord | null>(null);
   const [purchases, setPurchases] = useState<PurchaseRecord[]>([]);
+  const [orderLines, setOrderLines] = useState<{ sale: SalesRecord; purchases: PurchaseRecord[] }[]>([]);
   const [points, setPoints] = useState<Point[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -628,6 +642,27 @@ export default function RecordDetailModal(props: Props) {
           }
         }
 
+                // 1b. Every sales line of the same order (Excel works out margin per whole order)
+        let lines: { sale: SalesRecord; purchases: PurchaseRecord[] }[] = [];
+        if (saleRec) {
+          const s0 = saleRec;
+          if (s0.order_no == null) {
+            lines = [{ sale: s0, purchases: linked }];
+          } else {
+            const res = await getSalesData({ supplier: s0.supplier_name, search: s0.order_no, limit: 100 });
+            const same = res.records.filter(
+              (s) => s.order_no === s0.order_no && s.supplier_name === s0.supplier_name && s.id !== s0.id
+            );
+            const others = await Promise.all(
+              same.map(async (s) => ({
+                sale: s,
+                purchases: (await getPurchaseData({ sales_id: s.id, limit: 100 })).records,
+              }))
+            );
+            lines = [{ sale: s0, purchases: linked }, ...others];
+          }
+        }
+
         // 2. History for the graph: profit of each recent order of this supplier
         let history: Point[] = [];
         if (saleRec) {
@@ -663,6 +698,7 @@ export default function RecordDetailModal(props: Props) {
 
         if (cancelled) return;
         setSale(saleRec);
+        setOrderLines(lines);
         setPurchases(linked);
         setPoints(history);
       } catch (e) {
@@ -720,10 +756,11 @@ export default function RecordDetailModal(props: Props) {
     setVersion((v) => v + 1);
   };
 
-  const revenue = sale?.total_amt ?? null;
-  const cost = sumCost(purchases);
-  const profit = revenue != null && cost != null ? revenue - cost : null;
-  const margin = profit != null && revenue ? (profit / revenue) * 100 : null;
+  const summary = sale ? orderSummary(sale.order_no, orderLines.length ? orderLines : [{ sale, purchases }]) : null;
+  const revenue = summary ? summary.sales : null;
+  const cost = summary && summary.purchaseCount > 0 ? summary.cost : null;
+  const profit = summary ? summary.profit : null;
+  const margin = summary ? summary.margin : null;
 
   const orderedPurchases =
     kind === "purchase"
@@ -768,15 +805,15 @@ export default function RecordDetailModal(props: Props) {
           {!loading && !error && (
             <>
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                <Tile label="Sales total" value={money(revenue)} />
-                <Tile label="Purchase cost" value={money(cost)} />
+                <Tile label="Order sales total" value={money(revenue)} />
+                <Tile label="Order purchase cost (excl. GST)" value={money(cost)} />
                 <Tile
                   label={profit == null ? "Profit / Loss" : profit >= 0 ? "Profit" : "Loss"}
                   value={profit == null ? "—" : money(Math.abs(profit))}
                   tone={profit == null ? "plain" : profit >= 0 ? "good" : "bad"}
                 />
                 <Tile
-                  label="Margin"
+                  label="Margin (profit ÷ cost)"
                   value={pct(margin)}
                   tone={margin == null ? "plain" : margin >= 0 ? "good" : "bad"}
                 />

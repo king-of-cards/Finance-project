@@ -45,7 +45,8 @@ const purchaseInsertSQL = `INSERT INTO purchase_data
 	(sales_id, supplier_name, region, invoice_no, invoice_date, vendor_code, qty, cost_price,
 	 total_cost, other_charges, total_excl_gst, total_incl_gst, transporter_name, total_amount,
 	 remarks, source_sheet, source_row)
-	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+	ON CONFLICT DO NOTHING`
 
 type purchaseUploadRow struct {
 	line    int
@@ -116,6 +117,20 @@ type saleRef struct {
 	id       int
 	supplier string
 	sku      string
+	qty      *int
+}
+
+// intFrom reads a quantity whether PurchaseInput.Qty is int or *int.
+func intFrom(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case *int:
+		if n != nil {
+			return *n, true
+		}
+	}
+	return 0, false
 }
 
 // resolveSaleLinks fills in sales_id from Order No (+ Supplier, + Item Code when
@@ -136,7 +151,7 @@ func resolveSaleLinks(ctx context.Context, pool *pgxpool.Pool, rows []purchaseUp
 			keys = append(keys, k)
 		}
 		q, err := pool.Query(ctx,
-			`SELECT id, lower(btrim(order_no)), supplier_name, COALESCE(item_code, '')
+			`SELECT id, lower(btrim(order_no)), supplier_name, COALESCE(item_code, ''), qty
 			 FROM sales_data WHERE lower(btrim(order_no)) = ANY($1)`, keys)
 		if err != nil {
 			return nil, fmt.Errorf("looking up sales orders: %w", err)
@@ -145,10 +160,11 @@ func resolveSaleLinks(ctx context.Context, pool *pgxpool.Pool, rows []purchaseUp
 		for q.Next() {
 			var id int
 			var key, supplier, sku string
-			if err := q.Scan(&id, &key, &supplier, &sku); err != nil {
+			var qty *int
+			if err := q.Scan(&id, &key, &supplier, &sku, &qty); err != nil {
 				return nil, fmt.Errorf("reading sales orders: %w", err)
 			}
-			refs[key] = append(refs[key], saleRef{id: id, supplier: supplier, sku: sku})
+			refs[key] = append(refs[key], saleRef{id: id, supplier: supplier, sku: sku, qty: qty})
 		}
 		if err := q.Err(); err != nil {
 			return nil, fmt.Errorf("reading sales orders: %w", err)
@@ -178,6 +194,21 @@ func resolveSaleLinks(ctx context.Context, pool *pgxpool.Pool, rows []purchaseUp
 			}
 		}
 
+		// several sales rows share order + SKU: use the purchase qty to pick one
+		if len(cands) > 1 && r.sku != "" {
+			if pq, ok := intFrom(r.in.Qty); ok {
+				var byQty []saleRef
+				for _, s := range cands {
+					if s.qty != nil && *s.qty == pq {
+						byQty = append(byQty, s)
+					}
+				}
+				if len(byQty) > 0 {
+					cands = byQty
+				}
+			}
+		}
+
 		switch {
 		case len(same) == 0:
 			res.addError(r.line, "no sales record found for order %q and supplier %q (upload the sales data first)", r.orderNo, r.in.SupplierName)
@@ -191,7 +222,7 @@ func resolveSaleLinks(ctx context.Context, pool *pgxpool.Pool, rows []purchaseUp
 			res.addError(r.line, "order %q has %d SKUs (%s): add an Item Code to say which one this purchase belongs to",
 				r.orderNo, len(cands), strings.Join(skus, ", "))
 		case len(cands) > 1:
-			res.addError(r.line, "order %q with SKU %q matches %d sales rows, so the link is ambiguous", r.orderNo, r.sku, len(cands))
+			res.addError(r.line, "order %q with SKU %q still matches %d sales rows after checking qty, so the link is ambiguous", r.orderNo, r.sku, len(cands))
 		default:
 			id := cands[0].id
 			r.in.SalesID = &id
@@ -246,3 +277,4 @@ func BulkInsertPurchases(ctx context.Context, pool *pgxpool.Pool, filename strin
 	res.Inserted = len(rows)
 	return res, nil
 }
+
