@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"encoding/csv"
 	"errors"
 	"fmt"
@@ -9,10 +10,6 @@ import (
 	"math"
 	"strings"
 	"time"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // A "purchase order" is now one row of purchase_data (identified by its id).
@@ -33,8 +30,8 @@ type PurchaseOrder struct {
 	OtherCharges       *float64   `json:"other_charges"`
 	TotalExclGST       *float64   `json:"total_excl_gst"`
 	TotalInclGST       *float64   `json:"total_incl_gst"`
-	GSTAmount          *float64   `json:"gst_amount"`  // incl - excl (derived)
-	GSTPct             *float64   `json:"gst_pct"`     // derived from stored amounts
+	GSTAmount          *float64   `json:"gst_amount"` // incl - excl (derived)
+	GSTPct             *float64   `json:"gst_pct"`    // derived from stored amounts
 	TransporterName    *string    `json:"transporter_name"`
 	TotalAmount        *float64   `json:"total_amount"`
 	Remarks            *string    `json:"remarks"`
@@ -112,7 +109,6 @@ func buildPurchaseOrderQuery(filters PurchaseOrderFilters, selectClause string) 
 
 	var conditions []string
 	var args []interface{}
-	argPos := 1
 
 	switch filters.Status {
 	case "Linked":
@@ -122,28 +118,25 @@ func buildPurchaseOrderQuery(filters PurchaseOrderFilters, selectClause string) 
 	}
 
 	if filters.VendorID != "" {
-		conditions = append(conditions, fmt.Sprintf("p.supplier_name = $%d", argPos))
+		conditions = append(conditions, "p.supplier_name = ?")
 		args = append(args, filters.VendorID)
-		argPos++
 	}
 	if filters.From != "" {
-		conditions = append(conditions, fmt.Sprintf("p.invoice_date >= $%d::text::date", argPos))
+		conditions = append(conditions, "p.invoice_date >= CAST(? AS DATE)")
 		args = append(args, filters.From)
-		argPos++
 	}
 	if filters.To != "" {
-		conditions = append(conditions, fmt.Sprintf("p.invoice_date <= $%d::text::date", argPos))
+		conditions = append(conditions, "p.invoice_date <= CAST(? AS DATE)")
 		args = append(args, filters.To)
-		argPos++
 	}
 	if filters.Search != "" {
-		conditions = append(conditions, fmt.Sprintf(`(
-			p.invoice_no ILIKE $%[1]d OR p.supplier_name ILIKE $%[1]d OR
-			p.vendor_code ILIKE $%[1]d OR p.transporter_name ILIKE $%[1]d OR
-			s.order_no ILIKE $%[1]d OR s.dealer_name ILIKE $%[1]d OR s.item_code ILIKE $%[1]d
-		)`, argPos))
-		args = append(args, "%"+filters.Search+"%")
-		argPos++
+		// Postgres reused one $n for every column; MySQL needs one ? (and one arg) per column.
+		cols := []string{"p.invoice_no", "p.supplier_name", "p.vendor_code", "p.transporter_name",
+			"s.order_no", "s.dealer_name", "s.item_code"}
+		conditions = append(conditions, likeAny(cols))
+		for range cols {
+			args = append(args, "%"+filters.Search+"%")
+		}
 	}
 
 	if len(conditions) > 0 {
@@ -152,7 +145,7 @@ func buildPurchaseOrderQuery(filters PurchaseOrderFilters, selectClause string) 
 	return query, args
 }
 
-func GetPurchaseOrders(ctx context.Context, pool *pgxpool.Pool, filters PurchaseOrderFilters, page, limit int) (*PaginatedPurchaseOrders, error) {
+func GetPurchaseOrders(ctx context.Context, pool *Pool, filters PurchaseOrderFilters, page, limit int) (*PaginatedPurchaseOrders, error) {
 	countQuery, countArgs := buildPurchaseOrderQuery(filters, "SELECT COUNT(*)")
 
 	var total int
@@ -162,8 +155,7 @@ func GetPurchaseOrders(ctx context.Context, pool *pgxpool.Pool, filters Purchase
 
 	query, args := buildPurchaseOrderQuery(filters, poSelect)
 	offset := (page - 1) * limit
-	argPos := len(args) + 1
-	query += fmt.Sprintf(" ORDER BY p.invoice_date DESC NULLS LAST, p.id DESC LIMIT $%d OFFSET $%d", argPos, argPos+1)
+	query += " ORDER BY p.invoice_date IS NULL, p.invoice_date DESC, p.id DESC LIMIT ? OFFSET ?"
 	args = append(args, limit, offset)
 
 	rows, err := pool.Query(ctx, query, args...)
@@ -220,11 +212,11 @@ type PurchaseOrderDetail struct {
 	Discrepancy          *float64 `json:"discrepancy"`
 }
 
-func GetPurchaseOrderDetail(ctx context.Context, pool *pgxpool.Pool, id int) (*PurchaseOrderDetail, error) {
+func GetPurchaseOrderDetail(ctx context.Context, pool *Pool, id int) (*PurchaseOrderDetail, error) {
 	var d PurchaseOrderDetail
 
-	err := scanPO(pool.QueryRow(ctx, poSelect+poFrom+" WHERE p.id = $1", id), &d.PurchaseOrder)
-	if errors.Is(err, pgx.ErrNoRows) {
+	err := scanPO(pool.QueryRow(ctx, poSelect+poFrom+" WHERE p.id = ?", id), &d.PurchaseOrder)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrPurchaseOrderNotFound
 	}
 	if err != nil {
@@ -249,11 +241,11 @@ func GetPurchaseOrderDetail(ctx context.Context, pool *pgxpool.Pool, id int) (*P
 		err := pool.QueryRow(ctx, `
 			SELECT id, branch, order_no, order_date, invoice_no, invoice_date, dealer_name,
 			       city, item_code, qty, selling_price, total_amt, discount
-			FROM sales_data WHERE id = $1
+			FROM sales_data WHERE id = ?
 		`, *d.SalesID).Scan(&ls.SalesID, &ls.Branch, &ls.OrderNo, &ls.OrderDate, &ls.InvoiceNo,
 			&ls.InvoiceDate, &ls.DealerName, &ls.City, &ls.ItemCode, &ls.Qty,
 			&ls.SellingPrice, &ls.TotalAmt, &ls.Discount)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, fmt.Errorf("querying linked sale: %w", err)
 		}
 		if err == nil {
@@ -328,19 +320,16 @@ func (v *poValues) recompute(gstPct *float64, force bool) {
 }
 
 func mapPgError(err error) error {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		switch pgErr.Code {
-		case "23505":
-			return ErrDuplicatePurchase
-		case "23503":
-			return ErrSalesRecordNotFound
-		}
+	switch {
+	case isDuplicate(err):
+		return ErrDuplicatePurchase
+	case isFKViolation(err):
+		return ErrSalesRecordNotFound
 	}
 	return err
 }
 
-func CreatePurchaseOrder(ctx context.Context, pool *pgxpool.Pool, input CreatePurchaseOrderInput) (*PurchaseOrderDetail, error) {
+func CreatePurchaseOrder(ctx context.Context, pool *Pool, input CreatePurchaseOrderInput) (*PurchaseOrderDetail, error) {
 	if strings.TrimSpace(input.SupplierName) == "" {
 		return nil, ErrSupplierRequired
 	}
@@ -352,24 +341,25 @@ func CreatePurchaseOrder(ctx context.Context, pool *pgxpool.Pool, input CreatePu
 	}
 	v.recompute(input.GSTPct, false)
 
-	var id int
-	err := pool.QueryRow(ctx, `
+	// MySQL cannot read the target table in a VALUES sub-query (error 1093),
+	// so this is INSERT ... SELECT; the id comes from LAST_INSERT_ID() instead of RETURNING.
+	res, err := pool.Exec(ctx, `
 		INSERT INTO purchase_data
 			(sales_id, supplier_name, region, invoice_no, invoice_date, vendor_code, qty,
 			 cost_price, total_cost, other_charges, total_excl_gst, total_incl_gst,
 			 transporter_name, total_amount, remarks, source_sheet, source_row)
-		VALUES ($1, $2, $3, $4, $5::text::date, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+		SELECT ?, ?, ?, ?, CAST(? AS DATE), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 			'manual:api',
-			(SELECT COALESCE(MAX(source_row), 0) + 1 FROM purchase_data WHERE source_sheet = 'manual:api'))
-		RETURNING id
+			COALESCE(MAX(source_row), 0) + 1
+		FROM purchase_data WHERE source_sheet = 'manual:api'
 	`, input.SalesID, input.SupplierName, input.Region, input.InvoiceNo, input.InvoiceDate,
 		input.VendorCode, v.Qty, v.CostPrice, v.TotalCost, v.OtherCharges, v.ExclGST,
-		v.InclGST, input.TransporterName, v.TotalAmount, input.Remarks).Scan(&id)
+		v.InclGST, input.TransporterName, v.TotalAmount, input.Remarks)
 	if err != nil {
 		return nil, fmt.Errorf("inserting purchase order: %w", mapPgError(err))
 	}
 
-	return GetPurchaseOrderDetail(ctx, pool, id)
+	return GetPurchaseOrderDetail(ctx, pool, int(res.LastInsertID()))
 }
 
 // --- Update ---
@@ -395,7 +385,7 @@ type UpdatePurchaseOrderInput struct {
 	TotalAmount  *float64
 }
 
-func UpdatePurchaseOrder(ctx context.Context, pool *pgxpool.Pool, id int, input UpdatePurchaseOrderInput) (*PurchaseOrderDetail, error) {
+func UpdatePurchaseOrder(ctx context.Context, pool *Pool, id int, input UpdatePurchaseOrderInput) (*PurchaseOrderDetail, error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("beginning transaction: %w", err)
@@ -405,9 +395,9 @@ func UpdatePurchaseOrder(ctx context.Context, pool *pgxpool.Pool, id int, input 
 	var v poValues
 	err = tx.QueryRow(ctx, `
 		SELECT qty, cost_price, total_cost, other_charges, total_excl_gst, total_incl_gst, total_amount
-		FROM purchase_data WHERE id = $1 FOR UPDATE
+		FROM purchase_data WHERE id = ? FOR UPDATE
 	`, id).Scan(&v.Qty, &v.CostPrice, &v.TotalCost, &v.OtherCharges, &v.ExclGST, &v.InclGST, &v.TotalAmount)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrPurchaseOrderNotFound
 	}
 	if err != nil {
@@ -417,7 +407,7 @@ func UpdatePurchaseOrder(ctx context.Context, pool *pgxpool.Pool, id int, input 
 	// GST % to use if we recompute: given, else derived from stored amounts.
 	gstPct := input.GSTPct
 	if gstPct == nil && v.ExclGST != nil && v.InclGST != nil && *v.ExclGST > 0 {
-		g := round2((*v.InclGST/ *v.ExclGST - 1) * 100)
+		g := round2((*v.InclGST / *v.ExclGST - 1) * 100)
 		gstPct = &g
 	}
 
@@ -453,22 +443,22 @@ func UpdatePurchaseOrder(ctx context.Context, pool *pgxpool.Pool, id int, input 
 
 	_, err = tx.Exec(ctx, `
 		UPDATE purchase_data SET
-			supplier_name    = COALESCE($1, supplier_name),
-			region           = COALESCE($2, region),
-			invoice_no       = COALESCE($3, invoice_no),
-			invoice_date     = COALESCE($4::text::date, invoice_date),
-			vendor_code      = COALESCE($5, vendor_code),
-			transporter_name = COALESCE($6, transporter_name),
-			remarks          = COALESCE($7, remarks),
-			sales_id         = CASE WHEN $8::boolean THEN NULL ELSE COALESCE($9::int, sales_id) END,
-			qty              = $10,
-			cost_price       = $11,
-			total_cost       = $12,
-			other_charges    = $13,
-			total_excl_gst   = $14,
-			total_incl_gst   = $15,
-			total_amount     = $16
-		WHERE id = $17
+			supplier_name    = COALESCE(?, supplier_name),
+			region           = COALESCE(?, region),
+			invoice_no       = COALESCE(?, invoice_no),
+			invoice_date     = COALESCE(CAST(? AS DATE), invoice_date),
+			vendor_code      = COALESCE(?, vendor_code),
+			transporter_name = COALESCE(?, transporter_name),
+			remarks          = COALESCE(?, remarks),
+			sales_id         = CASE WHEN ? THEN NULL ELSE COALESCE(?, sales_id) END,
+			qty              = ?,
+			cost_price       = ?,
+			total_cost       = ?,
+			other_charges    = ?,
+			total_excl_gst   = ?,
+			total_incl_gst   = ?,
+			total_amount     = ?
+		WHERE id = ?
 	`, input.SupplierName, input.Region, input.InvoiceNo, input.InvoiceDate, input.VendorCode,
 		input.TransporterName, input.Remarks, input.UnlinkSales, input.SalesID,
 		v.Qty, v.CostPrice, v.TotalCost, v.OtherCharges, v.ExclGST, v.InclGST, v.TotalAmount, id)
@@ -487,8 +477,8 @@ func UpdatePurchaseOrder(ctx context.Context, pool *pgxpool.Pool, id int, input 
 // purchase_data has no status column, so there is no soft "cancel".
 // Nothing references purchase_data, so a hard delete is safe for integrity.
 
-func DeletePurchaseOrder(ctx context.Context, pool *pgxpool.Pool, id int) error {
-	tag, err := pool.Exec(ctx, `DELETE FROM purchase_data WHERE id = $1`, id)
+func DeletePurchaseOrder(ctx context.Context, pool *Pool, id int) error {
+	tag, err := pool.Exec(ctx, `DELETE FROM purchase_data WHERE id = ?`, id)
 	if err != nil {
 		return fmt.Errorf("deleting purchase order: %w", err)
 	}
@@ -500,9 +490,9 @@ func DeletePurchaseOrder(ctx context.Context, pool *pgxpool.Pool, id int) error 
 
 // --- CSV export ---
 
-func ExportPurchaseOrders(ctx context.Context, pool *pgxpool.Pool, filters PurchaseOrderFilters, w io.Writer) error {
+func ExportPurchaseOrders(ctx context.Context, pool *Pool, filters PurchaseOrderFilters, w io.Writer) error {
 	query, args := buildPurchaseOrderQuery(filters, poSelect)
-	query += " ORDER BY p.invoice_date DESC NULLS LAST, p.id DESC"
+	query += " ORDER BY p.invoice_date IS NULL, p.invoice_date DESC, p.id DESC"
 
 	rows, err := pool.Query(ctx, query, args...)
 	if err != nil {
@@ -560,6 +550,16 @@ func ExportPurchaseOrders(ctx context.Context, pool *pgxpool.Pool, filters Purch
 		return fmt.Errorf("iterating purchase order rows for export: %w", err)
 	}
 	return nil
+}
+
+// likeAny builds "(LOWER(c1) LIKE LOWER(?) OR LOWER(c2) LIKE LOWER(?) ...)" – the MySQL
+// replacement for "c1 ILIKE $n OR c2 ILIKE $n". The caller adds one arg per column.
+func likeAny(cols []string) string {
+	parts := make([]string, len(cols))
+	for i, c := range cols {
+		parts[i] = "LOWER(" + c + ") LIKE LOWER(?)"
+	}
+	return "(" + strings.Join(parts, " OR ") + ")"
 }
 
 func formatDatePtr(t *time.Time) string {

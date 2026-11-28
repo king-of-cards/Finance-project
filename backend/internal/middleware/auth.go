@@ -5,13 +5,12 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/king-of-cards/finance-project/internal/auth"
 	"github.com/king-of-cards/finance-project/internal/db"
 )
 
-func RequireAuth(pool *pgxpool.Pool, jwtSecret string) gin.HandlerFunc {
+func RequireAuth(pool *db.Pool, jwtSecret string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		header := c.GetHeader("Authorization")
 		if header == "" || !strings.HasPrefix(header, "Bearer ") {

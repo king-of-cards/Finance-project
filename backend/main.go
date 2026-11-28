@@ -25,10 +25,10 @@ func main() {
 	}
 	defer pool.Close()
 
-	log.Println("connected — starting server...")
+	log.Printf("connected to MySQL %s/%s — starting server on :%s", cfg.MySQLHost, cfg.MySQLDB, cfg.Port)
 
 	r := router.New(pool, cfg.JWTSecret, cfg.JWTExpiryHours)
-	if err := r.Run(":8000"); err != nil {
+	if err := r.Run(":" + cfg.Port); err != nil {
 		log.Fatalf("server failed: %v", err)
 	}
 }

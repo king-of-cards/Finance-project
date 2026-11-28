@@ -153,5 +153,3 @@ func writeExport(c *gin.Context, filename string, headers []string, help []colum
 	c.Header("Content-Disposition", `attachment; filename="`+filename+`"`)
 	c.Data(http.StatusOK, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", buf.Bytes())
 }
-
-

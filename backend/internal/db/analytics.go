@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // AnalyticsFilters are optional filters. Empty string = no filter.
@@ -26,20 +24,20 @@ func (f AnalyticsFilters) build(dateCol, supplierCol, regionCol string, extra ..
 
 	add := func(cond string, v interface{}) {
 		args = append(args, v)
-		conds = append(conds, fmt.Sprintf(cond, len(args)))
+		conds = append(conds, cond)
 	}
 
 	if f.From != "" {
-		add(dateCol+" >= $%d::date", f.From)
+		add(dateCol+" >= CAST(? AS DATE)", f.From)
 	}
 	if f.To != "" {
-		add(dateCol+" <= $%d::date", f.To)
+		add(dateCol+" <= CAST(? AS DATE)", f.To)
 	}
 	if f.Supplier != "" {
-		add(supplierCol+" = $%d", f.Supplier)
+		add(supplierCol+" = ?", f.Supplier)
 	}
 	if f.Region != "" {
-		add(regionCol+" = $%d", f.Region)
+		add(regionCol+" = ?", f.Region)
 	}
 	conds = append(conds, extra...)
 
@@ -118,7 +116,7 @@ const linkedCTE = `
 	)
 `
 
-func GetAnalyticsOverview(ctx context.Context, pool *pgxpool.Pool, filters AnalyticsFilters) (*AnalyticsOverview, error) {
+func GetAnalyticsOverview(ctx context.Context, pool *Pool, filters AnalyticsFilters) (*AnalyticsOverview, error) {
 	var a AnalyticsOverview
 	var err error
 
@@ -211,14 +209,14 @@ func GetAnalyticsOverview(ctx context.Context, pool *pgxpool.Pool, filters Analy
 	}
 
 	if a.SalesByMonth, err = fetchChart(ctx, pool, fmt.Sprintf(`
-		SELECT to_char(date_trunc('month', order_date), 'YYYY-MM'), COALESCE(SUM(total_amt), 0)
+		SELECT DATE_FORMAT(order_date, '%%Y-%%m'), COALESCE(SUM(total_amt), 0)
 		FROM sales_data %s GROUP BY 1 ORDER BY 1
 	`, swNN), sargsNN...); err != nil {
 		return nil, fmt.Errorf("sales_by_month: %w", err)
 	}
 
 	if a.QtySoldByMonth, err = fetchChart(ctx, pool, fmt.Sprintf(`
-		SELECT to_char(date_trunc('month', order_date), 'YYYY-MM'), COALESCE(SUM(qty), 0)
+		SELECT DATE_FORMAT(order_date, '%%Y-%%m'), COALESCE(SUM(qty), 0)
 		FROM sales_data %s GROUP BY 1 ORDER BY 1
 	`, swNN), sargsNN...); err != nil {
 		return nil, fmt.Errorf("qty_sold_by_month: %w", err)
@@ -257,14 +255,14 @@ func GetAnalyticsOverview(ctx context.Context, pool *pgxpool.Pool, filters Analy
 	}
 
 	if a.PurchaseByMonth, err = fetchChart(ctx, pool, fmt.Sprintf(`
-		SELECT to_char(date_trunc('month', invoice_date), 'YYYY-MM'), COALESCE(SUM(total_cost), 0)
+		SELECT DATE_FORMAT(invoice_date, '%%Y-%%m'), COALESCE(SUM(total_cost), 0)
 		FROM purchase_data %s GROUP BY 1 ORDER BY 1
 	`, pwNN), pargsNN...); err != nil {
 		return nil, fmt.Errorf("purchase_by_month: %w", err)
 	}
 
 	if a.GSTByMonth, err = fetchChart(ctx, pool, fmt.Sprintf(`
-		SELECT to_char(date_trunc('month', invoice_date), 'YYYY-MM'),
+		SELECT DATE_FORMAT(invoice_date, '%%Y-%%m'),
 		       COALESCE(SUM(COALESCE(total_incl_gst, 0) - COALESCE(total_excl_gst, 0)), 0)
 		FROM purchase_data %s GROUP BY 1 ORDER BY 1
 	`, pwNN), pargsNN...); err != nil {
@@ -294,7 +292,7 @@ func GetAnalyticsOverview(ctx context.Context, pool *pgxpool.Pool, filters Analy
 }
 
 // fetchChart runs a query returning (label, value) rows.
-func fetchChart(ctx context.Context, pool *pgxpool.Pool, query string, args ...interface{}) ([]ChartPoint, error) {
+func fetchChart(ctx context.Context, pool *Pool, query string, args ...interface{}) ([]ChartPoint, error) {
 	rows, err := pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -347,7 +345,7 @@ const orderMarginCTE = `
 		WHERE sales_id IS NOT NULL
 		GROUP BY sales_id
 	),
-	lines AS (
+	sale_lines AS (   -- "lines" is a reserved word in MySQL
 		SELECT s.id, s.supplier_name, s.region, s.order_no, s.order_date, s.item_code,
 		       s.total_amt, s.qty AS sold_qty,
 		       COALESCE(lc.n_purch, 0)      AS n_purch,
@@ -368,8 +366,8 @@ const orderMarginCTE = `
 		       SUM(n_with_cost)                           AS n_with_cost,
 		       SUM(sold_qty)                              AS sold_qty,
 		       SUM(bought_qty)                            AS bought_qty,
-		       COUNT(*) FILTER (WHERE total_amt IS NULL)  AS sales_missing
-		FROM lines
+		       SUM(CASE WHEN total_amt IS NULL THEN 1 ELSE 0 END) AS sales_missing
+		FROM sale_lines
 		GROUP BY supplier_name, order_no, item_code
 	),
 	orders AS (
@@ -381,22 +379,21 @@ const orderMarginCTE = `
 		       COALESCE(SUM(sales), 0)                     AS sales,
 		       COALESCE(SUM(cost), 0)                      AS cost,
 		       SUM(n_purch)                                AS purchases,
-		       COUNT(*) FILTER (WHERE n_purch = 0)         AS items_without_purchase,
+		       SUM(CASE WHEN n_purch = 0 THEN 1 ELSE 0 END) AS items_without_purchase,
 		       SUM(n_purch - n_with_cost)                  AS purchases_without_cost,
 		       SUM(sales_missing)                          AS sales_missing,
-		       COUNT(*) FILTER (
-		           WHERE n_purch > 0
-		             AND sold_qty IS NOT NULL
-		             AND bought_qty IS NOT NULL
-		             AND sold_qty <> bought_qty
-		       )                                           AS qty_mismatch_items
+		       SUM(CASE WHEN n_purch > 0
+		                 AND sold_qty IS NOT NULL
+		                 AND bought_qty IS NOT NULL
+		                 AND sold_qty <> bought_qty
+		                THEN 1 ELSE 0 END)                 AS qty_mismatch_items
 		FROM items
 		GROUP BY supplier_name, order_no
 	),
 	om AS (
 		SELECT orders.*,
 		       CASE
-		         WHEN order_no IS NULL OR btrim(order_no) = '' THEN 'Sample / no-order cost'
+		         WHEN order_no IS NULL OR TRIM(order_no) = ''  THEN 'Sample / no-order cost'
 		         WHEN purchases = 0                            THEN 'No purchase linked'
 		         WHEN items_without_purchase > 0               THEN 'Some cards have no purchase'
 		         WHEN purchases_without_cost > 0               THEN 'Some purchases have no cost'
@@ -425,15 +422,15 @@ func marginPct(profit, cost float64) float64 {
 }
 
 // GetMarginSummary applies f (date on order_date, supplier, region) to orders.
-func GetMarginSummary(ctx context.Context, pool *pgxpool.Pool, f AnalyticsFilters) (MarginSummary, error) {
+func GetMarginSummary(ctx context.Context, pool *Pool, f AnalyticsFilters) (MarginSummary, error) {
 	var m MarginSummary
 	where, args := f.build("order_date", "supplier_name", "region")
 
 	err := pool.QueryRow(ctx, orderMarginCTE+fmt.Sprintf(`
-		SELECT COALESCE(SUM(sales) FILTER (WHERE status = 'OK'), 0),
-		       COALESCE(SUM(cost)  FILTER (WHERE status = 'OK'), 0),
-		       COUNT(*) FILTER (WHERE status = 'OK'),
-		       COUNT(*) FILTER (WHERE status <> 'OK')
+		SELECT COALESCE(SUM(CASE WHEN status = 'OK' THEN sales END), 0),
+		       COALESCE(SUM(CASE WHEN status = 'OK' THEN cost  END), 0),
+		       COALESCE(SUM(CASE WHEN status = 'OK'  THEN 1 ELSE 0 END), 0),
+		       COALESCE(SUM(CASE WHEN status <> 'OK' THEN 1 ELSE 0 END), 0)
 		FROM om %s
 	`, where), args...).Scan(&m.Sales, &m.Cost, &m.OKOrders, &m.ExcludedOrders)
 	if err != nil {
@@ -446,7 +443,7 @@ func GetMarginSummary(ctx context.Context, pool *pgxpool.Pool, f AnalyticsFilter
 
 // getMarginChart returns margin % (profit / cost * 100) of OK orders grouped by labelExpr,
 // which must be an expression over om columns, e.g. "supplier_name".
-func getMarginChart(ctx context.Context, pool *pgxpool.Pool, f AnalyticsFilters, labelExpr string, extraConds ...string) ([]ChartPoint, error) {
+func getMarginChart(ctx context.Context, pool *Pool, f AnalyticsFilters, labelExpr string, extraConds ...string) ([]ChartPoint, error) {
 	conds := append([]string{"status = 'OK'"}, extraConds...)
 	where, args := f.build("order_date", "supplier_name", "region", conds...)
 
@@ -458,4 +455,4 @@ func getMarginChart(ctx context.Context, pool *pgxpool.Pool, f AnalyticsFilters,
 	`, labelExpr, where), args...)
 }
 
-const monthLabelExpr = "to_char(date_trunc('month', order_date), 'YYYY-MM')"
+const monthLabelExpr = "DATE_FORMAT(order_date, '%Y-%m')"

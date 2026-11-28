@@ -2,11 +2,9 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type ChargeType struct {
@@ -19,7 +17,7 @@ type ChargeType struct {
 var ErrChargeTypeNotFound = errors.New("charge type not found")
 var ErrChargeTypeInUse = errors.New("charge type is in use and cannot be deleted")
 
-func GetChargeTypes(ctx context.Context, pool *pgxpool.Pool) ([]ChargeType, error) {
+func GetChargeTypes(ctx context.Context, pool *Pool) ([]ChargeType, error) {
 	rows, err := pool.Query(ctx, `SELECT charge_type_id, name, default_rate_min, default_rate_max FROM finance_charge_types ORDER BY name`)
 	if err != nil {
 		return nil, fmt.Errorf("querying charge types: %w", err)
@@ -41,17 +39,15 @@ func GetChargeTypes(ctx context.Context, pool *pgxpool.Pool) ([]ChargeType, erro
 	return types, nil
 }
 
-func CreateChargeType(ctx context.Context, pool *pgxpool.Pool, chargeTypeID, name string, min, max float64) (*ChargeType, error) {
-	var ct ChargeType
-	err := pool.QueryRow(ctx, `
+func CreateChargeType(ctx context.Context, pool *Pool, chargeTypeID, name string, min, max float64) (*ChargeType, error) {
+	_, err := pool.Exec(ctx, `
 		INSERT INTO finance_charge_types (charge_type_id, name, default_rate_min, default_rate_max)
-		VALUES ($1, $2, $3, $4)
-		RETURNING charge_type_id, name, default_rate_min, default_rate_max
-	`, chargeTypeID, name, min, max).Scan(&ct.ChargeTypeID, &ct.Name, &ct.DefaultRateMin, &ct.DefaultRateMax)
+		VALUES (?, ?, ?, ?)
+	`, chargeTypeID, name, min, max)
 	if err != nil {
 		return nil, fmt.Errorf("creating charge type: %w", err)
 	}
-	return &ct, nil
+	return getChargeType(ctx, pool, chargeTypeID)
 }
 
 type UpdateChargeTypeInput struct {
@@ -60,14 +56,12 @@ type UpdateChargeTypeInput struct {
 	DefaultRateMax *float64
 }
 
-func UpdateChargeType(ctx context.Context, pool *pgxpool.Pool, chargeTypeID string, input UpdateChargeTypeInput) (*ChargeType, error) {
+func UpdateChargeType(ctx context.Context, pool *Pool, chargeTypeID string, input UpdateChargeTypeInput) (*ChargeType, error) {
 	var setClauses []string
 	var args []interface{}
-	argPos := 1
 	addField := func(column string, value interface{}) {
-		setClauses = append(setClauses, fmt.Sprintf("%s = $%d", column, argPos))
+		setClauses = append(setClauses, column+" = ?")
 		args = append(args, value)
-		argPos++
 	}
 	if input.Name != nil {
 		addField("name", *input.Name)
@@ -83,27 +77,38 @@ func UpdateChargeType(ctx context.Context, pool *pgxpool.Pool, chargeTypeID stri
 		return nil, ErrNoFieldsToUpdate
 	}
 
-	query := fmt.Sprintf(`
-		UPDATE finance_charge_types SET %s WHERE charge_type_id = $%d
-		RETURNING charge_type_id, name, default_rate_min, default_rate_max
-	`, joinComma(setClauses), argPos)
+	query := fmt.Sprintf(`UPDATE finance_charge_types SET %s WHERE charge_type_id = ?`, joinComma(setClauses))
 	args = append(args, chargeTypeID)
 
-	var ct ChargeType
-	err := pool.QueryRow(ctx, query, args...).Scan(&ct.ChargeTypeID, &ct.Name, &ct.DefaultRateMin, &ct.DefaultRateMax)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrChargeTypeNotFound
-	}
+	res, err := pool.Exec(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("updating charge type: %w", err)
 	}
+	if res.RowsAffected() == 0 {
+		return nil, ErrChargeTypeNotFound
+	}
+	return getChargeType(ctx, pool, chargeTypeID)
+}
 
+// getChargeType replaces Postgres "RETURNING ..." after INSERT/UPDATE.
+func getChargeType(ctx context.Context, pool *Pool, chargeTypeID string) (*ChargeType, error) {
+	var ct ChargeType
+	err := pool.QueryRow(ctx, `
+		SELECT charge_type_id, name, default_rate_min, default_rate_max
+		FROM finance_charge_types WHERE charge_type_id = ?
+	`, chargeTypeID).Scan(&ct.ChargeTypeID, &ct.Name, &ct.DefaultRateMin, &ct.DefaultRateMax)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrChargeTypeNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading charge type: %w", err)
+	}
 	return &ct, nil
 }
 
-func DeleteChargeType(ctx context.Context, pool *pgxpool.Pool, chargeTypeID string) error {
+func DeleteChargeType(ctx context.Context, pool *Pool, chargeTypeID string) error {
 	var inUse bool
-	err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM finance_line_item_charges WHERE charge_type_id = $1)`, chargeTypeID).Scan(&inUse)
+	err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM finance_line_item_charges WHERE charge_type_id = ?)`, chargeTypeID).Scan(&inUse)
 	if err != nil {
 		return fmt.Errorf("checking charge type usage: %w", err)
 	}
@@ -111,7 +116,7 @@ func DeleteChargeType(ctx context.Context, pool *pgxpool.Pool, chargeTypeID stri
 		return ErrChargeTypeInUse
 	}
 
-	result, err := pool.Exec(ctx, `DELETE FROM finance_charge_types WHERE charge_type_id = $1`, chargeTypeID)
+	result, err := pool.Exec(ctx, `DELETE FROM finance_charge_types WHERE charge_type_id = ?`, chargeTypeID)
 	if err != nil {
 		return fmt.Errorf("deleting charge type: %w", err)
 	}

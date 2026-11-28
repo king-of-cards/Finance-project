@@ -5,16 +5,15 @@ import (
 	"strconv"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/king-of-cards/finance-project/internal/db"
 )
 
 type CommentHandler struct {
-	Pool *pgxpool.Pool
+	Pool *db.Pool
 }
 
-func NewCommentHandler(pool *pgxpool.Pool) *CommentHandler {
+func NewCommentHandler(pool *db.Pool) *CommentHandler {
 	return &CommentHandler{Pool: pool}
 }
 

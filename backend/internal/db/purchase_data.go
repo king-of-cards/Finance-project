@@ -3,7 +3,6 @@ package db
 import (
 	"context"
 	"fmt"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"strings"
 	"time"
 )
@@ -52,33 +51,29 @@ const purchaseFrom = ` FROM purchase_data p LEFT JOIN sales_data s ON s.id = p.s
 func buildPurchaseDataWhere(f PurchaseDataFilters) (string, []interface{}) {
 	var conds []string
 	var args []interface{}
-	pos := 1
 
 	if f.Supplier != "" {
-		conds = append(conds, fmt.Sprintf("p.supplier_name = $%d", pos))
+		conds = append(conds, "p.supplier_name = ?")
 		args = append(args, f.Supplier)
-		pos++
 	}
 	if f.From != "" {
-		conds = append(conds, fmt.Sprintf("p.invoice_date >= $%d", pos))
+		conds = append(conds, "p.invoice_date >= CAST(? AS DATE)")
 		args = append(args, f.From)
-		pos++
 	}
 	if f.To != "" {
-		conds = append(conds, fmt.Sprintf("p.invoice_date <= $%d", pos))
+		conds = append(conds, "p.invoice_date <= CAST(? AS DATE)")
 		args = append(args, f.To)
-		pos++
 	}
 	if f.SalesID != nil {
-		conds = append(conds, fmt.Sprintf("p.sales_id = $%d", pos))
+		conds = append(conds, "p.sales_id = ?")
 		args = append(args, *f.SalesID)
-		pos++
 	}
 	if f.Search != "" {
-		conds = append(conds, fmt.Sprintf(`(p.invoice_no ILIKE $%[1]d OR p.vendor_code ILIKE $%[1]d
-			OR p.transporter_name ILIKE $%[1]d OR s.order_no ILIKE $%[1]d OR s.dealer_name ILIKE $%[1]d)`, pos))
-		args = append(args, "%"+f.Search+"%")
-		pos++
+		cols := []string{"p.invoice_no", "p.vendor_code", "p.transporter_name", "s.order_no", "s.dealer_name"}
+		conds = append(conds, likeAny(cols))
+		for range cols {
+			args = append(args, "%"+f.Search+"%")
+		}
 	}
 	if len(conds) == 0 {
 		return "", args
@@ -87,7 +82,7 @@ func buildPurchaseDataWhere(f PurchaseDataFilters) (string, []interface{}) {
 
 }
 
-func GetPurchaseData(ctx context.Context, pool *pgxpool.Pool, f PurchaseDataFilters, page, limit int) (*PaginatedPurchaseData, error) {
+func GetPurchaseData(ctx context.Context, pool *Pool, f PurchaseDataFilters, page, limit int) (*PaginatedPurchaseData, error) {
 	where, args := buildPurchaseDataWhere(f)
 
 	var total int
@@ -99,7 +94,7 @@ func GetPurchaseData(ctx context.Context, pool *pgxpool.Pool, f PurchaseDataFilt
 		p.vendor_code, p.qty, p.cost_price, p.total_cost, p.other_charges, p.total_excl_gst,
 		p.total_incl_gst, p.transporter_name, p.total_amount, p.remarks, p.source_sheet, p.source_row,
 		s.order_no, s.dealer_name` + purchaseFrom + where +
-		fmt.Sprintf(" ORDER BY p.invoice_date DESC NULLS LAST, p.id LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2)
+		" ORDER BY p.invoice_date IS NULL, p.invoice_date DESC, p.id LIMIT ? OFFSET ?"
 	args = append(args, limit, (page-1)*limit)
 
 	rows, err := pool.Query(ctx, query, args...)

@@ -2,13 +2,11 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // A "vendor" is a distinct supplier_name found in sales_data and/or
@@ -114,9 +112,12 @@ const vendorSummarySQL = `
 	       COALESCE(p.qty_purchased, 0)         AS qty_purchased,
 	       s.last_order_date                    AS last_order_date,
 	       p.last_invoice_date                  AS last_invoice_date,
+	       -- MySQL GREATEST() returns NULL if any argument is NULL (Postgres ignores NULLs),
+	       -- so each side falls back to the other one.
 	       CASE
-	         WHEN GREATEST(s.last_order_date, p.last_invoice_date)
-	              >= CURRENT_DATE - ` + "%d" + `
+	         WHEN GREATEST(COALESCE(s.last_order_date, p.last_invoice_date),
+	                       COALESCE(p.last_invoice_date, s.last_order_date))
+	              >= CURRENT_DATE - INTERVAL ` + "%d" + ` DAY
 	         THEN 'Active' ELSE 'Inactive'
 	       END                                  AS status
 	FROM names n
@@ -152,17 +153,15 @@ func buildVendorQuery(filters VendorFilters) (string, []interface{}) {
 
 	var conditions []string
 	var args []interface{}
-	argPos := 1
 
 	if filters.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("status = $%d", argPos))
+		conditions = append(conditions, "status = ?")
 		args = append(args, filters.Status)
-		argPos++
 	}
 	if filters.Search != "" {
-		conditions = append(conditions, fmt.Sprintf("name ILIKE $%d", argPos))
+		// ILIKE -> LOWER(..) LIKE LOWER(..): case-insensitive whatever the column collation is
+		conditions = append(conditions, "LOWER(name) LIKE LOWER(?)")
 		args = append(args, "%"+filters.Search+"%")
-		argPos++
 	}
 
 	if len(conditions) > 0 {
@@ -173,7 +172,7 @@ func buildVendorQuery(filters VendorFilters) (string, []interface{}) {
 	return query, args
 }
 
-func GetVendors(ctx context.Context, pool *pgxpool.Pool, filters VendorFilters) ([]Vendor, error) {
+func GetVendors(ctx context.Context, pool *Pool, filters VendorFilters) ([]Vendor, error) {
 	query, args := buildVendorQuery(filters)
 
 	rows, err := pool.Query(ctx, query, args...)
@@ -197,11 +196,11 @@ func GetVendors(ctx context.Context, pool *pgxpool.Pool, filters VendorFilters) 
 }
 
 // GetVendorDetail: vendorID is the supplier_name.
-func GetVendorDetail(ctx context.Context, pool *pgxpool.Pool, vendorID string) (*VendorDetail, error) {
+func GetVendorDetail(ctx context.Context, pool *Pool, vendorID string) (*VendorDetail, error) {
 	var d VendorDetail
 
-	v, err := scanVendor(pool.QueryRow(ctx, vendorSelect()+" WHERE name = $1", vendorID))
-	if errors.Is(err, pgx.ErrNoRows) {
+	v, err := scanVendor(pool.QueryRow(ctx, vendorSelect()+" WHERE name = ?", vendorID))
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrVendorNotFound
 	}
 	if err != nil {
@@ -216,7 +215,7 @@ func GetVendorDetail(ctx context.Context, pool *pgxpool.Pool, vendorID string) (
 		       COUNT(DISTINCT dealer_name),
 		       COUNT(DISTINCT city)
 		FROM sales_data
-		WHERE supplier_name = $1
+		WHERE supplier_name = ?
 	`, vendorID).Scan(&d.UniqueOrders, &d.UniqueInvoices, &d.UniqueDealers, &d.UniqueCities)
 	if err != nil {
 		return nil, fmt.Errorf("querying vendor sales rollups: %w", err)
@@ -226,7 +225,7 @@ func GetVendorDetail(ctx context.Context, pool *pgxpool.Pool, vendorID string) (
 		SELECT COALESCE(SUM(other_charges), 0),
 		       COALESCE(SUM(COALESCE(total_incl_gst, 0) - COALESCE(total_excl_gst, 0)), 0)
 		FROM purchase_data
-		WHERE supplier_name = $1
+		WHERE supplier_name = ?
 	`, vendorID).Scan(&d.TotalOtherCharges, &d.TotalGST)
 	if err != nil {
 		return nil, fmt.Errorf("querying vendor purchase rollups: %w", err)
@@ -240,7 +239,7 @@ func GetVendorDetail(ctx context.Context, pool *pgxpool.Pool, vendorID string) (
 
 	err = pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM sales_data s
-		WHERE s.supplier_name = $1
+		WHERE s.supplier_name = ?
 		  AND NOT EXISTS (SELECT 1 FROM purchase_data p WHERE p.sales_id = s.id)
 	`, vendorID).Scan(&d.UnlinkedSalesRows)
 	if err != nil {
@@ -250,10 +249,10 @@ func GetVendorDetail(ctx context.Context, pool *pgxpool.Pool, vendorID string) (
 	return &d, nil
 }
 
-func GetVendorOrders(ctx context.Context, pool *pgxpool.Pool, vendorID string, page, limit int) (*PaginatedVendorOrders, error) {
+func GetVendorOrders(ctx context.Context, pool *Pool, vendorID string, page, limit int) (*PaginatedVendorOrders, error) {
 	var total int
 	err := pool.QueryRow(ctx, `
-		SELECT COUNT(*) FROM sales_data WHERE supplier_name = $1
+		SELECT COUNT(*) FROM sales_data WHERE supplier_name = ?
 	`, vendorID).Scan(&total)
 	if err != nil {
 		return nil, fmt.Errorf("counting vendor orders: %w", err)
@@ -270,9 +269,9 @@ func GetVendorOrders(ctx context.Context, pool *pgxpool.Pool, vendorID string, p
 		       END AS margin_pct
 		FROM sales_data s
 		LEFT JOIN pc ON pc.sales_id = s.id
-		WHERE s.supplier_name = $1
-		ORDER BY s.order_date DESC NULLS LAST, s.id DESC
-		LIMIT $2 OFFSET $3
+		WHERE s.supplier_name = ?
+		ORDER BY s.order_date IS NULL, s.order_date DESC, s.id DESC
+		LIMIT ? OFFSET ?
 	`, vendorID, limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("querying vendor orders: %w", err)
@@ -339,14 +338,14 @@ type UpdateVendorInput struct {
 	Rating        *int16
 }
 
-func CreateVendor(ctx context.Context, pool *pgxpool.Pool, input CreateVendorInput) (*Vendor, error) {
+func CreateVendor(ctx context.Context, pool *Pool, input CreateVendorInput) (*Vendor, error) {
 	return nil, ErrVendorReadOnly
 }
 
-func UpdateVendor(ctx context.Context, pool *pgxpool.Pool, vendorID string, input UpdateVendorInput) (*Vendor, error) {
+func UpdateVendor(ctx context.Context, pool *Pool, vendorID string, input UpdateVendorInput) (*Vendor, error) {
 	return nil, ErrVendorReadOnly
 }
 
-func DeactivateVendor(ctx context.Context, pool *pgxpool.Pool, vendorID string) (*Vendor, error) {
+func DeactivateVendor(ctx context.Context, pool *Pool, vendorID string) (*Vendor, error) {
 	return nil, ErrVendorReadOnly
 }

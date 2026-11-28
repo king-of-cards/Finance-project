@@ -9,13 +9,12 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/king-of-cards/finance-project/internal/db"
 )
 
-// ---- ASSUMPTION 1: how to get the logged-in user's name ----
-// Change the keys to whatever your middleware/auth.go sets with c.Set(...).
+// Name of the logged-in user, recorded as approver / payer.
+// middleware/auth.go sets "user_id" with c.Set(...).
 func paymentActor(c *gin.Context) string {
 	for _, key := range []string{"username", "email", "user_email", "user_id"} {
 		if v, ok := c.Get(key); ok {
@@ -46,16 +45,12 @@ func paymentError(c *gin.Context, err error) {
 	case errors.Is(err, db.ErrAlreadyApproved),
 		errors.Is(err, db.ErrAlreadyPaid),
 		errors.Is(err, db.ErrNotApproved),
+		errors.Is(err, db.ErrNothingToPay),
 		errors.Is(err, db.ErrApprovalStale):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	case errors.Is(err, db.ErrNotAllVerified),
 		errors.Is(err, db.ErrCannotApprove):
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
-	case errors.Is(err, db.ErrAlreadyApproved),
-		errors.Is(err, db.ErrAlreadyPaid),
-		errors.Is(err, db.ErrNotApproved),
-		errors.Is(err, db.ErrNothingToPay),
-		errors.Is(err, db.ErrApprovalStale):
 	default:
 		log.Printf("payment approvals: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
@@ -63,7 +58,7 @@ func paymentError(c *gin.Context, err error) {
 }
 
 // GET /payment-approvals?status=&search=&vendorId=&from=&to=&page=&limit=
-func GetPaymentApprovals(pool *pgxpool.Pool) gin.HandlerFunc {
+func GetPaymentApprovals(pool *db.Pool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 		limit, _ := strconv.Atoi(c.DefaultQuery("limit", "10"))
@@ -92,7 +87,7 @@ func GetPaymentApprovals(pool *pgxpool.Pool) gin.HandlerFunc {
 }
 
 // GET /payment-approvals/:id
-func GetPaymentApprovalDetail(pool *pgxpool.Pool) gin.HandlerFunc {
+func GetPaymentApprovalDetail(pool *db.Pool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id, ok := paymentID(c)
 		if !ok {
@@ -122,7 +117,7 @@ func blankToNil(s *string) *string {
 }
 
 // POST /payment-approvals/:id/approve
-func ApprovePaymentApproval(pool *pgxpool.Pool) gin.HandlerFunc {
+func ApprovePaymentApproval(pool *db.Pool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id, ok := paymentID(c)
 		if !ok {
@@ -157,7 +152,7 @@ type markPaidRequest struct {
 }
 
 // POST /payment-approvals/:id/mark-paid
-func MarkPaymentApprovalPaid(pool *pgxpool.Pool) gin.HandlerFunc {
+func MarkPaymentApprovalPaid(pool *db.Pool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id, ok := paymentID(c)
 		if !ok {

@@ -65,9 +65,10 @@ var purchaseHelp = []columnHelp{
 }
 
 // writeTemplate sends an .xlsx file.
-//   Sheet 1 "Data": header row, then empty pre-formatted rows for people to fill in.
-//                   This is the only sheet the upload reads.
-//   Sheet 2 "How to fill": what to enter in each column, with an example. Ignored on upload.
+//
+//	Sheet 1 "Data": header row, then empty pre-formatted rows for people to fill in.
+//	                This is the only sheet the upload reads.
+//	Sheet 2 "How to fill": what to enter in each column, with an example. Ignored on upload.
 func writeTemplate(c *gin.Context, filename string, headers []string, help []columnHelp) {
 	fail := func() { c.String(http.StatusInternalServerError, "could not build the template") }
 
@@ -103,8 +104,8 @@ func writeTemplate(c *gin.Context, filename string, headers []string, help []col
 		styleFor[kind] = id
 	}
 	head, _ := f.NewStyle(&excelize.Style{
-		Font: &excelize.Font{Bold: true},
-		Fill: excelize.Fill{Type: "pattern", Color: []string{"#E5E7EB"}, Pattern: 1},
+		Font:   &excelize.Font{Bold: true},
+		Fill:   excelize.Fill{Type: "pattern", Color: []string{"#E5E7EB"}, Pattern: 1},
 		NumFmt: 49,
 	})
 

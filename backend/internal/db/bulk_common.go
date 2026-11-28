@@ -12,9 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/go-sql-driver/mysql"
 	"github.com/xuri/excelize/v2"
 )
 
@@ -280,48 +278,48 @@ func (p *rowParser) date(label, s string) *string {
 
 // runBatch inserts every row in ONE transaction: all rows are saved or none are.
 // A rejected row comes back as *RowError; anything else is a real error.
-func runBatch(ctx context.Context, pool *pgxpool.Pool, sql string, args [][]any, lines []int) (*RowError, error) {
+// MySQL has no pgx.Batch: the statement is prepared once inside the transaction
+// and executed per row, which gives the same all-or-nothing result.
+func runBatch(ctx context.Context, pool *Pool, query string, args [][]any, lines []int) (*RowError, error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
 
-	batch := &pgx.Batch{}
-	for _, a := range args {
-		batch.Queue(sql, a...)
+	stmt, err := tx.Prepare(ctx, query)
+	if err != nil {
+		return nil, err
 	}
-	br := tx.SendBatch(ctx, batch)
-	for i := range args {
-		if _, err := br.Exec(); err != nil {
-			_ = br.Close()
+	defer stmt.Close()
+
+	for i, a := range args {
+		if _, err := stmt.ExecContext(ctx, a...); err != nil {
 			if re := dbRowError(lines[i], err); re != nil {
 				return re, nil
 			}
 			return nil, err
 		}
 	}
-	if err := br.Close(); err != nil {
-		return nil, err
-	}
 	return nil, tx.Commit(ctx)
 }
 
 func dbRowError(line int, err error) *RowError {
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) {
+	var me *mysql.MySQLError
+	if !errors.As(err, &me) {
 		return nil
 	}
-	switch pgErr.Code {
-	case "23505":
+	switch me.Number {
+	case mysqlErrDupEntry:
 		return &RowError{Row: line, Message: "already exists: this file's row was uploaded before"}
-	case "23502":
-		return &RowError{Row: line, Message: "a required value is missing (" + pgErr.ColumnName + ")"}
-	case "22001":
+	case mysqlErrBadNull, mysqlErrNoDefault:
+		return &RowError{Row: line, Message: "a required value is missing (" + me.Message + ")"}
+	case mysqlErrDataTooLong:
 		return &RowError{Row: line, Message: "a text value is too long for its column"}
-	case "22003":
+	case mysqlErrOutOfRange:
 		return &RowError{Row: line, Message: "a number is too large for its column"}
+	case mysqlErrNoReferencedRow:
+		return &RowError{Row: line, Message: "the linked sales record does not exist"}
 	}
-	return &RowError{Row: line, Message: "the database rejected this row: " + pgErr.Message}
+	return &RowError{Row: line, Message: "the database rejected this row: " + me.Message}
 }
-

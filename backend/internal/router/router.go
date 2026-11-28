@@ -2,13 +2,13 @@ package router
 
 import (
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/king-of-cards/finance-project/internal/db"
 
 	"github.com/king-of-cards/finance-project/internal/handlers"
 	"github.com/king-of-cards/finance-project/internal/middleware"
 )
 
-func New(pool *pgxpool.Pool, jwtSecret string, jwtExpiryHr int) *gin.Engine {
+func New(pool *db.Pool, jwtSecret string, jwtExpiryHr int) *gin.Engine {
 	r := gin.Default()
 	r.Use(middleware.CORS())
 

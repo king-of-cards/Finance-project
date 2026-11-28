@@ -3,8 +3,6 @@ package db
 import (
 	"context"
 	"fmt"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Header text (letters and digits only, lowercase) -> sales_data column.
@@ -37,8 +35,8 @@ const salesInsertSQL = `INSERT INTO sales_data
 	(supplier_name, region, branch, order_no, order_date, invoice_no, invoice_date,
 	 dealer_name, city, item_code, qty, selling_price, total_amt, discount, remarks,
 	 source_sheet, source_row)
-	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
-	ON CONFLICT DO NOTHING`
+	VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	ON DUPLICATE KEY UPDATE id = id` // = Postgres ON CONFLICT DO NOTHING
 
 type salesUploadRow struct {
 	line int
@@ -106,7 +104,7 @@ func parseSalesTable(table [][]string, defaultSupplier string) ([]salesUploadRow
 
 // BulkInsertSales validates the whole file, then saves it all in one transaction.
 // If any row is invalid, nothing is saved. dryRun = validate only.
-func BulkInsertSales(ctx context.Context, pool *pgxpool.Pool, filename string, table [][]string, defaultSupplier string, dryRun bool) (*BulkResult, error) {
+func BulkInsertSales(ctx context.Context, pool *Pool, filename string, table [][]string, defaultSupplier string, dryRun bool) (*BulkResult, error) {
 	rows, res := parseSalesTable(table, defaultSupplier)
 	res.DryRun = dryRun
 	if len(rows) == 0 && res.ErrorCount == 0 {

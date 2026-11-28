@@ -1,20 +1,19 @@
 package handlers
 
 import (
-	"net/http"
 	"log"
+	"net/http"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/king-of-cards/finance-project/internal/db"
 )
 
 type DashboardHandler struct {
-	Pool *pgxpool.Pool
+	Pool *db.Pool
 }
 
-func NewDashboardHandler(pool *pgxpool.Pool) *DashboardHandler {
+func NewDashboardHandler(pool *db.Pool) *DashboardHandler {
 	return &DashboardHandler{Pool: pool}
 }
 

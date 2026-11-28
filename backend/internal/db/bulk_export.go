@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Most rows one export may return. Larger results ask the user to narrow the filters.
@@ -31,7 +29,7 @@ func (f ExportFilter) where(supplierCol, dateCol string, searchCols []string) (s
 	var args []any
 	add := func(cond string, v any) {
 		args = append(args, v)
-		conds = append(conds, strings.ReplaceAll(cond, "?", fmt.Sprintf("$%d", len(args))))
+		conds = append(conds, cond)
 	}
 
 	if f.Supplier != "" {
@@ -52,13 +50,10 @@ func (f ExportFilter) where(supplierCol, dateCol string, searchCols []string) (s
 		add(dateCol+" <= ?", t)
 	}
 	if f.Search != "" {
-		args = append(args, "%"+f.Search+"%")
-		n := len(args)
-		parts := make([]string, len(searchCols))
-		for i, c := range searchCols {
-			parts[i] = fmt.Sprintf("%s ILIKE $%d", c, n)
+		conds = append(conds, likeAny(searchCols))
+		for range searchCols {
+			args = append(args, "%"+f.Search+"%")
 		}
-		conds = append(conds, "("+strings.Join(parts, " OR ")+")")
 	}
 
 	if len(conds) == 0 {
@@ -76,7 +71,7 @@ func val[T any](p *T) any {
 }
 
 // ExportSales returns one []any per row, in the same column order as SalesTemplateHeaders.
-func ExportSales(ctx context.Context, pool *pgxpool.Pool, f ExportFilter) ([][]any, error) {
+func ExportSales(ctx context.Context, pool *Pool, f ExportFilter) ([][]any, error) {
 	where, args, err := f.where("supplier_name", "order_date",
 		[]string{"order_no", "invoice_no", "dealer_name", "item_code"})
 	if err != nil {
@@ -87,7 +82,7 @@ func ExportSales(ctx context.Context, pool *pgxpool.Pool, f ExportFilter) ([][]a
 		SELECT supplier_name, region, branch, order_no, order_date, invoice_no, invoice_date,
 		       dealer_name, city, item_code, qty, selling_price, total_amt, discount, remarks
 		FROM sales_data %s
-		ORDER BY order_date DESC NULLS LAST, id DESC
+		ORDER BY order_date IS NULL, order_date DESC, id DESC
 		LIMIT %d`, where, MaxExportRows+1), args...)
 	if err != nil {
 		return nil, fmt.Errorf("exporting sales data: %w", err)
@@ -120,7 +115,7 @@ func ExportSales(ctx context.Context, pool *pgxpool.Pool, f ExportFilter) ([][]a
 
 // ExportPurchases returns one []any per row, in the same column order as PurchaseTemplateHeaders.
 // Order No and Item Code come from the linked sales row.
-func ExportPurchases(ctx context.Context, pool *pgxpool.Pool, f ExportFilter) ([][]any, error) {
+func ExportPurchases(ctx context.Context, pool *Pool, f ExportFilter) ([][]any, error) {
 	where, args, err := f.where("p.supplier_name", "p.invoice_date",
 		[]string{"p.invoice_no", "p.vendor_code", "s.order_no", "s.dealer_name", "s.item_code"})
 	if err != nil {
@@ -134,7 +129,7 @@ func ExportPurchases(ctx context.Context, pool *pgxpool.Pool, f ExportFilter) ([
 		FROM purchase_data p
 		LEFT JOIN sales_data s ON s.id = p.sales_id
 		%s
-		ORDER BY p.invoice_date DESC NULLS LAST, p.id DESC
+		ORDER BY p.invoice_date IS NULL, p.invoice_date DESC, p.id DESC
 		LIMIT %d`, where, MaxExportRows+1), args...)
 	if err != nil {
 		return nil, fmt.Errorf("exporting purchase data: %w", err)
@@ -165,4 +160,3 @@ func ExportPurchases(ctx context.Context, pool *pgxpool.Pool, f ExportFilter) ([
 	}
 	return out, nil
 }
-

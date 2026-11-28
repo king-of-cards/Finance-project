@@ -4,16 +4,15 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/king-of-cards/finance-project/internal/db"
 )
 
 type AnalyticsHandler struct {
-	Pool *pgxpool.Pool
+	Pool *db.Pool
 }
 
-func NewAnalyticsHandler(pool *pgxpool.Pool) *AnalyticsHandler {
+func NewAnalyticsHandler(pool *db.Pool) *AnalyticsHandler {
 	return &AnalyticsHandler{Pool: pool}
 }
 

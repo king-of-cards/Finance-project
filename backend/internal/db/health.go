@@ -1,36 +1,28 @@
-package db 
+package db
 
 import (
 	"context"
 	"fmt"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-
 type SmokeTestResult struct {
-	PostgresVersion string
-	VendorCount     int
-	EntryCount      int
+	ServerVersion string
+	SalesRows     int
+	PurchaseRows  int
 }
 
-
-func SmokeTest(ctx context.Context, pool *pgxpool.Pool)  (*SmokeTestResult, error) {
+// SmokeTest checks the MySQL connection and that the two main tables are there.
+func SmokeTest(ctx context.Context, pool *Pool) (*SmokeTestResult, error) {
 	res := &SmokeTestResult{}
 
-	if err := pool.QueryRow(ctx, "SELECT version()").Scan(&res.PostgresVersion); err != nil {
-		return nil, fmt.Errorf("SELECT version() failed: %w", err)
+	if err := pool.QueryRow(ctx, "SELECT VERSION()").Scan(&res.ServerVersion); err != nil {
+		return nil, fmt.Errorf("SELECT VERSION() failed: %w", err)
 	}
-
-	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM vendors").Scan(&res.VendorCount); err != nil {
-		return nil, fmt.Errorf("COUNT(*) FROM vendors failed (has the schema been migrated?): %w", err)
+	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM sales_data").Scan(&res.SalesRows); err != nil {
+		return nil, fmt.Errorf("COUNT(*) FROM sales_data failed: %w", err)
 	}
-
-	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM vendor_entries").Scan(&res.EntryCount); err != nil {
-		return nil, fmt.Errorf("COUNT(*) FROM vendor_entries failed: %w", err)
+	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM purchase_data").Scan(&res.PurchaseRows); err != nil {
+		return nil, fmt.Errorf("COUNT(*) FROM purchase_data failed: %w", err)
 	}
- 
 	return res, nil
-
-	
 }

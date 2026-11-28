@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Comment struct {
@@ -20,9 +18,9 @@ type Comment struct {
 
 var ErrCommentNotFound = errors.New("comment not found")
 
-func GetComments(ctx context.Context, pool *pgxpool.Pool, poNumber string) ([]Comment, error) {
+func GetComments(ctx context.Context, pool *Pool, poNumber string) ([]Comment, error) {
 	var exists bool
-	err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM finance_purchase_orders WHERE po_number = $1)`, poNumber).Scan(&exists)
+	err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM finance_purchase_orders WHERE po_number = ?)`, poNumber).Scan(&exists)
 	if err != nil {
 		return nil, fmt.Errorf("checking purchase order existence: %w", err)
 	}
@@ -34,7 +32,7 @@ func GetComments(ctx context.Context, pool *pgxpool.Pool, poNumber string) ([]Co
 		SELECT c.comment_id, c.po_number, c.author_id, u.name, c.comment_text, c.created_at
 		FROM finance_order_comments c
 		JOIN finance_users u ON u.user_id = c.author_id
-		WHERE c.po_number = $1
+		WHERE c.po_number = ?
 		ORDER BY c.created_at ASC
 	`, poNumber)
 	if err != nil {
@@ -57,9 +55,9 @@ func GetComments(ctx context.Context, pool *pgxpool.Pool, poNumber string) ([]Co
 	return comments, nil
 }
 
-func AddComment(ctx context.Context, pool *pgxpool.Pool, poNumber, authorID, commentText string) (*Comment, error) {
+func AddComment(ctx context.Context, pool *Pool, poNumber, authorID, commentText string) (*Comment, error) {
 	var exists bool
-	err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM finance_purchase_orders WHERE po_number = $1)`, poNumber).Scan(&exists)
+	err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM finance_purchase_orders WHERE po_number = ?)`, poNumber).Scan(&exists)
 	if err != nil {
 		return nil, fmt.Errorf("checking purchase order existence: %w", err)
 	}
@@ -67,19 +65,24 @@ func AddComment(ctx context.Context, pool *pgxpool.Pool, poNumber, authorID, com
 		return nil, ErrPurchaseOrderNotFound
 	}
 
-	var commentID int64
-	var createdAt time.Time
-	err = pool.QueryRow(ctx, `
+	// MySQL has no RETURNING: insert, take the AUTO_INCREMENT id, then read created_at.
+	res, err := pool.Exec(ctx, `
 		INSERT INTO finance_order_comments (po_number, author_id, comment_text)
-		VALUES ($1, $2, $3)
-		RETURNING comment_id, created_at
-	`, poNumber, authorID, commentText).Scan(&commentID, &createdAt)
+		VALUES (?, ?, ?)
+	`, poNumber, authorID, commentText)
 	if err != nil {
 		return nil, fmt.Errorf("inserting comment: %w", err)
 	}
+	commentID := res.LastInsertID()
+
+	var createdAt time.Time
+	err = pool.QueryRow(ctx, `SELECT created_at FROM finance_order_comments WHERE comment_id = ?`, commentID).Scan(&createdAt)
+	if err != nil {
+		return nil, fmt.Errorf("reading new comment: %w", err)
+	}
 
 	var authorName string
-	err = pool.QueryRow(ctx, `SELECT name FROM finance_users WHERE user_id = $1`, authorID).Scan(&authorName)
+	err = pool.QueryRow(ctx, `SELECT name FROM finance_users WHERE user_id = ?`, authorID).Scan(&authorName)
 	if err != nil {
 		return nil, fmt.Errorf("fetching author name: %w", err)
 	}
@@ -94,10 +97,10 @@ func AddComment(ctx context.Context, pool *pgxpool.Pool, poNumber, authorID, com
 	}, nil
 }
 
-func DeleteComment(ctx context.Context, pool *pgxpool.Pool, commentID int64) error {
-	result, err := pool.Exec(ctx, `DELETE FROM finance_order_comments WHERE comment_id = $1`, commentID)
+func DeleteComment(ctx context.Context, pool *Pool, commentID int64) error {
+	result, err := pool.Exec(ctx, `DELETE FROM finance_order_comments WHERE comment_id = ?`, commentID)
 	if err != nil {
-		return fmt.Errorf("deleting comment: %w", err)   
+		return fmt.Errorf("deleting comment: %w", err)
 	}
 	if result.RowsAffected() == 0 {
 		return ErrCommentNotFound

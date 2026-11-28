@@ -2,11 +2,9 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // SalesInput is the editable set of fields (used for both create and update).
@@ -33,13 +31,13 @@ const salesSelect = `SELECT id, supplier_name, region, branch, order_no, order_d
 	dealer_name, city, item_code, qty, selling_price, total_amt, discount, remarks,
 	source_sheet, source_row FROM sales_data`
 
-func GetSalesByID(ctx context.Context, pool *pgxpool.Pool, id int) (*SalesRecord, error) {
+func GetSalesByID(ctx context.Context, pool *Pool, id int) (*SalesRecord, error) {
 	var r SalesRecord
-	err := pool.QueryRow(ctx, salesSelect+" WHERE id = $1", id).Scan(
+	err := pool.QueryRow(ctx, salesSelect+" WHERE id = ?", id).Scan(
 		&r.ID, &r.SupplierName, &r.Region, &r.Branch, &r.OrderNo, &r.OrderDate,
 		&r.InvoiceNo, &r.InvoiceDate, &r.DealerName, &r.City, &r.ItemCode, &r.Qty,
 		&r.SellingPrice, &r.TotalAmt, &r.Discount, &r.Remarks, &r.SourceSheet, &r.SourceRow)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
@@ -48,7 +46,7 @@ func GetSalesByID(ctx context.Context, pool *pgxpool.Pool, id int) (*SalesRecord
 	return &r, nil
 }
 
-func CreateSalesRecord(ctx context.Context, pool *pgxpool.Pool, in SalesInput) (*SalesRecord, error) {
+func CreateSalesRecord(ctx context.Context, pool *Pool, in SalesInput) (*SalesRecord, error) {
 	orderDate, err := ParseDate(in.OrderDate)
 	if err != nil {
 		return nil, err
@@ -58,24 +56,22 @@ func CreateSalesRecord(ctx context.Context, pool *pgxpool.Pool, in SalesInput) (
 		return nil, err
 	}
 
-	var id int
-	err = pool.QueryRow(ctx, `INSERT INTO sales_data
+	res, err := pool.Exec(ctx, `INSERT INTO sales_data
 		(supplier_name, region, branch, order_no, order_date, invoice_no, invoice_date,
 		 dealer_name, city, item_code, qty, selling_price, total_amt, discount, remarks,
 		 source_sheet, source_row)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'manual',0)
-		RETURNING id`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'manual',0)`,
 		in.SupplierName, in.Region, in.Branch, in.OrderNo, orderDate, in.InvoiceNo, invoiceDate,
 		in.DealerName, in.City, in.ItemCode, in.Qty, in.SellingPrice, in.TotalAmt, in.Discount, in.Remarks,
-	).Scan(&id)
+	)
 	if err != nil {
 		return nil, fmt.Errorf("creating sales record: %w", err)
 	}
-	return GetSalesByID(ctx, pool, id)
+	return GetSalesByID(ctx, pool, int(res.LastInsertID()))
 }
 
 // UpdateSalesRecord replaces all editable fields of the record.
-func UpdateSalesRecord(ctx context.Context, pool *pgxpool.Pool, id int, in SalesInput) (*SalesRecord, error) {
+func UpdateSalesRecord(ctx context.Context, pool *Pool, id int, in SalesInput) (*SalesRecord, error) {
 	orderDate, err := ParseDate(in.OrderDate)
 	if err != nil {
 		return nil, err
@@ -86,10 +82,10 @@ func UpdateSalesRecord(ctx context.Context, pool *pgxpool.Pool, id int, in Sales
 	}
 
 	tag, err := pool.Exec(ctx, `UPDATE sales_data SET
-		supplier_name=$1, region=$2, branch=$3, order_no=$4, order_date=$5, invoice_no=$6,
-		invoice_date=$7, dealer_name=$8, city=$9, item_code=$10, qty=$11, selling_price=$12,
-		total_amt=$13, discount=$14, remarks=$15
-		WHERE id=$16`,
+		supplier_name=?, region=?, branch=?, order_no=?, order_date=?, invoice_no=?,
+		invoice_date=?, dealer_name=?, city=?, item_code=?, qty=?, selling_price=?,
+		total_amt=?, discount=?, remarks=?
+		WHERE id=?`,
 		in.SupplierName, in.Region, in.Branch, in.OrderNo, orderDate, in.InvoiceNo,
 		invoiceDate, in.DealerName, in.City, in.ItemCode, in.Qty, in.SellingPrice,
 		in.TotalAmt, in.Discount, in.Remarks, id)
@@ -102,8 +98,8 @@ func UpdateSalesRecord(ctx context.Context, pool *pgxpool.Pool, id int, in Sales
 	return GetSalesByID(ctx, pool, id)
 }
 
-func DeleteSalesRecord(ctx context.Context, pool *pgxpool.Pool, id int) error {
-	tag, err := pool.Exec(ctx, "DELETE FROM sales_data WHERE id = $1", id)
+func DeleteSalesRecord(ctx context.Context, pool *Pool, id int) error {
+	tag, err := pool.Exec(ctx, "DELETE FROM sales_data WHERE id = ?", id)
 	if err != nil {
 		if isFKViolation(err) {
 			return ErrInUse // purchase rows still point at this sale

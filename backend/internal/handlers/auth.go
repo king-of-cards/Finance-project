@@ -5,19 +5,18 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/king-of-cards/finance-project/internal/auth"
 	"github.com/king-of-cards/finance-project/internal/db"
 )
 
 type AuthHandler struct {
-	Pool        *pgxpool.Pool
+	Pool        *db.Pool
 	JWTSecret   string
 	JWTExpiryHr int
 }
 
-func NewAuthHandler(pool *pgxpool.Pool, jwtSecret string, jwtExpiryHr int) *AuthHandler {
+func NewAuthHandler(pool *db.Pool, jwtSecret string, jwtExpiryHr int) *AuthHandler {
 	return &AuthHandler{Pool: pool, JWTSecret: jwtSecret, JWTExpiryHr: jwtExpiryHr}
 }
 

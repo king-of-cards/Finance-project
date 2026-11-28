@@ -6,16 +6,15 @@ import (
 	"strconv"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/king-of-cards/finance-project/internal/db"
 )
 
 type VendorHandler struct {
-	Pool *pgxpool.Pool
+	Pool *db.Pool
 }
 
-func NewVendorHandler(pool *pgxpool.Pool) *VendorHandler {
+func NewVendorHandler(pool *db.Pool) *VendorHandler {
 	return &VendorHandler{Pool: pool}
 }
 

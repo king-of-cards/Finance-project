@@ -2,11 +2,9 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"time"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type FinanceUser struct {
@@ -17,7 +15,7 @@ type FinanceUser struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-func GetAllUsers(ctx context.Context, pool *pgxpool.Pool) ([]FinanceUser, error) {
+func GetAllUsers(ctx context.Context, pool *Pool) ([]FinanceUser, error) {
 	rows, err := pool.Query(ctx, `
 		SELECT user_id, name, role, email, created_at
 		FROM finance_users
@@ -44,15 +42,15 @@ func GetAllUsers(ctx context.Context, pool *pgxpool.Pool) ([]FinanceUser, error)
 	return users, nil
 }
 
-func GetUsersByRole(ctx context.Context, pool *pgxpool.Pool, role string) ([]FinanceUser, error) {
-	var rows pgx.Rows
+func GetUsersByRole(ctx context.Context, pool *Pool, role string) ([]FinanceUser, error) {
+	var rows *sql.Rows
 	var err error
 
 	if role == "" {
 		rows, err = pool.Query(ctx, `SELECT user_id, name, role, email, created_at FROM finance_users ORDER BY name `)
 
 	} else {
-		rows, err = pool.Query(ctx, `SELECT user_id, name, role, email,created_at FROM finance_users WHERE role = $1 ORDER BY name`, role)
+		rows, err = pool.Query(ctx, `SELECT user_id, name, role, email,created_at FROM finance_users WHERE role = ? ORDER BY name`, role)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("querying finance_users:%w", err)

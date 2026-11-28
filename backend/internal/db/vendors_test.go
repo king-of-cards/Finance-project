@@ -18,8 +18,8 @@ func TestBuildVendorQuery_NoFilters(t *testing.T) {
 
 func TestBuildVendorQuery_StatusOnly(t *testing.T) {
 	query, args := buildVendorQuery(VendorFilters{Status: "Active"})
-	if !strings.Contains(query, "status = $1") {
-		t.Errorf("expected 'status = $1' in query, got: %s", query)
+	if !strings.Contains(query, "status = ?") {
+		t.Errorf("expected 'status = ?' in query, got: %s", query)
 	}
 	if len(args) != 1 || args[0] != "Active" {
 		t.Errorf("expected args = [\"Active\"], got %v", args)
@@ -31,8 +31,8 @@ func TestBuildVendorQuery_StatusOnly(t *testing.T) {
 func TestBuildVendorQuery_SearchOnly(t *testing.T) {
 	query, args := buildVendorQuery(VendorFilters{Search: "steel"})
 
-	if !strings.Contains(query, "name ILIKE $1") {
-		t.Errorf("expected 'name ILIKE $1' in query, got: %s", query)
+	if !strings.Contains(query, "LOWER(name) LIKE LOWER(?)") {
+		t.Errorf("expected 'LOWER(name) LIKE LOWER(?)' in query, got: %s", query)
 	}
 
 	if len(args) != 1 || args[0] != "%steel%" {
@@ -42,7 +42,7 @@ func TestBuildVendorQuery_SearchOnly(t *testing.T) {
 
 func TestBuildVendorQuery_StatusAndSearchCombined(t *testing.T) {
 	query, args := buildVendorQuery(VendorFilters{Status: "Active", Search: "steel"})
-	if !strings.Contains(query, "status = $1 AND name ILIKE $2") {
+	if !strings.Contains(query, "status = ? AND LOWER(name) LIKE LOWER(?)") {
 		t.Errorf("expected properly spaced WHERE clause, got: %s", query)
 	}
 	if len(args) != 2 || args[0] != "Active" || args[1] != "%steel%" {
@@ -52,16 +52,20 @@ func TestBuildVendorQuery_StatusAndSearchCombined(t *testing.T) {
 
 func TestBuildVendorQuery_ArgOrderMatchesPlaceholderOrder(t *testing.T) {
 	query, args := buildVendorQuery(VendorFilters{Status: "Inactive", Search: "metal"})
-	idx1 := strings.Index(query, "$1")
-	idx2 := strings.Index(query, "$2")
-	if idx1 == -1 || idx2 == -1 || idx1 > idx2 {
-		t.Fatalf("expected $1 to appear before $2 in query, got: %s", query)
+	// MySQL placeholders are positional (?), so the status condition must come first.
+	idxStatus := strings.Index(query, "status = ?")
+	idxName := strings.Index(query, "LOWER(name) LIKE LOWER(?)")
+	if idxStatus == -1 || idxName == -1 || idxStatus > idxName {
+		t.Fatalf("expected status condition before name condition, got: %s", query)
+	}
+	if strings.Count(query, "?") != len(args) {
+		t.Fatalf("expected %d placeholders, got %d in: %s", len(args), strings.Count(query, "?"), query)
 	}
 	if args[0] != "Inactive" {
-		t.Errorf("expected args[0] to be 'Inactive' (matches $1), got %v", args[0])
+		t.Errorf("expected args[0] to be 'Inactive', got %v", args[0])
 	}
 	if args[1] != "%metal%" {
-		t.Errorf("expected args[1] to be '%%metal%%' (matches $2), got %v", args[1])
+		t.Errorf("expected args[1] to be '%%metal%%', got %v", args[1])
 	}
 }
 

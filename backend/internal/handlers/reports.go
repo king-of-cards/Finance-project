@@ -7,17 +7,16 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jung-kurt/gofpdf"
 
 	"github.com/king-of-cards/finance-project/internal/db"
 )
 
 type ReportsHandler struct {
-	Pool *pgxpool.Pool
+	Pool *db.Pool
 }
 
-func NewReportsHandler(pool *pgxpool.Pool) *ReportsHandler {
+func NewReportsHandler(pool *db.Pool) *ReportsHandler {
 	return &ReportsHandler{Pool: pool}
 }
 

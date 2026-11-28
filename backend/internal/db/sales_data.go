@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type SalesRecord struct {
@@ -48,32 +46,29 @@ type PaginatedSalesData struct {
 func buildSalesDataWhere(f SalesDataFilters) (string, []interface{}) {
 	var conds []string
 	var args []interface{}
-	pos := 1
 
 	if f.Supplier != "" {
-		conds = append(conds, fmt.Sprintf("supplier_name = $%d", pos))
+		conds = append(conds, "supplier_name = ?")
 		args = append(args, f.Supplier)
-		pos++
 	}
 
 	if f.From != "" {
-		conds = append(conds, fmt.Sprintf("order_date >= $%d", pos))
+		conds = append(conds, "order_date >= CAST(? AS DATE)")
 		args = append(args, f.From)
-		pos++
 	}
 
 	if f.To != "" {
-		conds = append(conds, fmt.Sprintf("order_date <= $%d", pos))
+		conds = append(conds, "order_date <= CAST(? AS DATE)")
 		args = append(args, f.To)
-		pos++
 	}
 
 	if f.Search != "" {
-		// one placeholder reused across all searched columns
-		conds = append(conds, fmt.Sprintf(`(order_no ILIKE $%[1]d OR invoice_no ILIKE $%[1]d
-			OR dealer_name ILIKE $%[1]d OR city ILIKE $%[1]d OR item_code ILIKE $%[1]d)`, pos))
-		args = append(args, "%"+f.Search+"%")
-		pos++
+		// one ? (and one arg) per searched column
+		cols := []string{"order_no", "invoice_no", "dealer_name", "city", "item_code"}
+		conds = append(conds, likeAny(cols))
+		for range cols {
+			args = append(args, "%"+f.Search+"%")
+		}
 	}
 
 	if len(conds) == 0 {
@@ -82,7 +77,7 @@ func buildSalesDataWhere(f SalesDataFilters) (string, []interface{}) {
 	return " WHERE " + strings.Join(conds, " AND "), args
 }
 
-func GetSalesData(ctx context.Context, pool *pgxpool.Pool, f SalesDataFilters, page, limit int) (*PaginatedSalesData, error) {
+func GetSalesData(ctx context.Context, pool *Pool, f SalesDataFilters, page, limit int) (*PaginatedSalesData, error) {
 	where, args := buildSalesDataWhere(f)
 	var total int
 	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM sales_data"+where, args...).Scan(&total); err != nil {
@@ -93,7 +88,7 @@ func GetSalesData(ctx context.Context, pool *pgxpool.Pool, f SalesDataFilters, p
 		dealer_name, city, item_code, qty, selling_price, total_amt, discount, remarks,
 		source_sheet, source_row
 		FROM sales_data` + where +
-		fmt.Sprintf(" ORDER BY order_date DESC NULLS LAST, id LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2)
+		" ORDER BY order_date IS NULL, order_date DESC, id LIMIT ? OFFSET ?"
 	args = append(args, limit, (page-1)*limit)
 
 	rows, err := pool.Query(ctx, query, args...)

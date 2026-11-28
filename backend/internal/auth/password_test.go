@@ -2,36 +2,57 @@ package auth
 
 import "testing"
 
-func TestHashPassword_ProducesDifferentHashForSamePassword(t *testing.T) {
-	hash1, err := HashPassword("King@123")
+const testSecret = "test-secret-for-unit-tests-only"
+
+func TestGenerateToken_SetsJTI(t *testing.T) {
+	tokenStr, _, jti, err := GenerateToken("admin", "approver", testSecret, 1)
 	if err != nil {
-		t.Fatalf("HashPassword returned error: %v", err)
+		t.Fatalf("GenerateToken returned error: %v", err)
 	}
-	hash2, err := HashPassword("King@123")
+	if jti == "" {
+		t.Fatal("expected GenerateToken to return a non-empty jti")
+	}
+
+	claims, err := ValidateToken(tokenStr, testSecret)
 	if err != nil {
-		t.Fatalf("HashPassword returned error: %v", err)
+		t.Fatalf("ValidateToken returned error: %v", err)
 	}
-	if hash1 == hash2 {
-		t.Error("expected two hashes of the same password to differ (bcrypt salts them), but they matched")
-	}
-}
-
-func TestCheckPassword_CorrectPassword(t *testing.T) {
-	hash, _ := HashPassword("King@123")
-	if !CheckPassword("King@123", hash) {
-		t.Error("expected CheckPassword to return true for the correct password")
+	if claims.ID != jti {
+		t.Errorf("expected claims.ID to equal returned jti %q, got %q", jti, claims.ID)
 	}
 }
 
-func TestCheckPassword_WrongPassword(t *testing.T) {
-	hash, _ := HashPassword("King@123")
-	if CheckPassword("WrongPassword", hash) {
-		t.Error("expected CheckPassword to return false for an incorrect password")
+func TestGenerateAndValidateToken_RoundTrip(t *testing.T) {
+	tokenStr, _, _, err := GenerateToken("manoj", "finance", testSecret, 1)
+	if err != nil {
+		t.Fatalf("GenerateToken returned error: %v", err)
+	}
+	claims, err := ValidateToken(tokenStr, testSecret)
+	if err != nil {
+		t.Fatalf("ValidateToken returned error: %v", err)
+	}
+	if claims.UserID != "manoj" {
+		t.Errorf("expected UserID 'manoj', got %q", claims.UserID)
+	}
+	if claims.Role != "finance" {
+		t.Errorf("expected Role 'finance', got %q", claims.Role)
 	}
 }
 
-func TestCheckPassword_EmptyHash(t *testing.T) {
-	if CheckPassword("anything", "") {
-		t.Error("expected CheckPassword to return false when hash is empty")
+func TestValidateToken_WrongSecret(t *testing.T) {
+	tokenStr, _, _, err := GenerateToken("admin", "approver", testSecret, 1)
+	if err != nil {
+		t.Fatalf("GenerateToken returned error: %v", err)
+	}
+	_, err = ValidateToken(tokenStr, "a-completely-different-secret")
+	if err == nil {
+		t.Error("expected ValidateToken to fail with the wrong secret, but it succeeded")
+	}
+}
+
+func TestValidateToken_GarbageInput(t *testing.T) {
+	_, err := ValidateToken("not.a.real.jwt", testSecret)
+	if err == nil {
+		t.Error("expected ValidateToken to fail on garbage input, but it succeeded")
 	}
 }

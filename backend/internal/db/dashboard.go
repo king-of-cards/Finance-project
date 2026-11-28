@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // DashboardFilters keeps the same shape the handler already uses.
@@ -102,7 +100,7 @@ type DashboardOverview struct {
 	RecentPurchases []RecentPurchase `json:"recent_purchases"`
 }
 
-func GetDashboardOverview(ctx context.Context, pool *pgxpool.Pool, filters DashboardFilters) (*DashboardOverview, error) {
+func GetDashboardOverview(ctx context.Context, pool *Pool, filters DashboardFilters) (*DashboardOverview, error) {
 	f := AnalyticsFilters{From: filters.From, To: filters.To, Supplier: filters.VendorID}
 
 	d := DashboardOverview{
@@ -171,7 +169,7 @@ func GetDashboardOverview(ctx context.Context, pool *pgxpool.Pool, filters Dashb
 	byMonth := func(table, dateCol, agg string) ([]ChartPoint, error) {
 		w, a := f.build(dateCol, "supplier_name", "region", dateCol+" IS NOT NULL")
 		return fetchChart(ctx, pool, fmt.Sprintf(`
-			SELECT to_char(date_trunc('month', %s), 'YYYY-MM'), COALESCE(%s, 0)
+			SELECT DATE_FORMAT(%s, '%%Y-%%m'), COALESCE(%s, 0)
 			FROM %s %s
 			GROUP BY 1 ORDER BY 1
 		`, dateCol, agg, table, w), a...)
@@ -212,7 +210,7 @@ func GetDashboardOverview(ctx context.Context, pool *pgxpool.Pool, filters Dashb
 	saleRows, err := pool.Query(ctx, fmt.Sprintf(`
 		SELECT id, supplier_name, order_no, order_date, invoice_no, dealer_name, city, qty, total_amt
 		FROM sales_data %s
-		ORDER BY order_date DESC NULLS LAST, id DESC
+		ORDER BY order_date IS NULL, order_date DESC, id DESC
 		LIMIT 5
 	`, where), args...)
 	if err != nil {
@@ -233,7 +231,7 @@ func GetDashboardOverview(ctx context.Context, pool *pgxpool.Pool, filters Dashb
 	purRows, err := pool.Query(ctx, fmt.Sprintf(`
 		SELECT id, supplier_name, invoice_no, invoice_date, vendor_code, qty, transporter_name, total_cost
 		FROM purchase_data %s
-		ORDER BY invoice_date DESC NULLS LAST, id DESC
+		ORDER BY invoice_date IS NULL, invoice_date DESC, id DESC
 		LIMIT 5
 	`, where), args...)
 	if err != nil {

@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Header text (letters and digits only, lowercase) -> purchase_data column.
@@ -45,8 +43,8 @@ const purchaseInsertSQL = `INSERT INTO purchase_data
 	(sales_id, supplier_name, region, invoice_no, invoice_date, vendor_code, qty, cost_price,
 	 total_cost, other_charges, total_excl_gst, total_incl_gst, transporter_name, total_amount,
 	 remarks, source_sheet, source_row)
-	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
-	ON CONFLICT DO NOTHING`
+	VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	ON DUPLICATE KEY UPDATE id = id` // = Postgres ON CONFLICT DO NOTHING
 
 type purchaseUploadRow struct {
 	line    int
@@ -136,7 +134,7 @@ func intFrom(v any) (int, bool) {
 // resolveSaleLinks fills in sales_id from Order No (+ Supplier, + Item Code when
 // the order has several SKUs). Rows with no Order No stay unlinked.
 // Rows that cannot be linked are reported and dropped from the returned list.
-func resolveSaleLinks(ctx context.Context, pool *pgxpool.Pool, rows []purchaseUploadRow, res *BulkResult) ([]purchaseUploadRow, error) {
+func resolveSaleLinks(ctx context.Context, pool *Pool, rows []purchaseUploadRow, res *BulkResult) ([]purchaseUploadRow, error) {
 	wanted := map[string]bool{}
 	for _, r := range rows {
 		if r.orderNo != "" {
@@ -146,13 +144,14 @@ func resolveSaleLinks(ctx context.Context, pool *pgxpool.Pool, rows []purchaseUp
 
 	refs := map[string][]saleRef{}
 	if len(wanted) > 0 {
-		keys := make([]string, 0, len(wanted))
+		keys := make([]any, 0, len(wanted))
 		for k := range wanted {
 			keys = append(keys, k)
 		}
+		// = ANY($1) with an array -> IN (?, ?, ...) with one arg per key
 		q, err := pool.Query(ctx,
-			`SELECT id, lower(btrim(order_no)), supplier_name, COALESCE(item_code, ''), qty
-			 FROM sales_data WHERE lower(btrim(order_no)) = ANY($1)`, keys)
+			`SELECT id, LOWER(TRIM(order_no)), supplier_name, COALESCE(item_code, ''), qty
+			 FROM sales_data WHERE LOWER(TRIM(order_no)) IN (`+placeholders(len(keys))+`)`, keys...)
 		if err != nil {
 			return nil, fmt.Errorf("looking up sales orders: %w", err)
 		}
@@ -234,7 +233,7 @@ func resolveSaleLinks(ctx context.Context, pool *pgxpool.Pool, rows []purchaseUp
 
 // BulkInsertPurchases validates the whole file, then saves it all in one transaction.
 // If any row is invalid, nothing is saved. dryRun = validate only.
-func BulkInsertPurchases(ctx context.Context, pool *pgxpool.Pool, filename string, table [][]string, defaultSupplier string, dryRun bool) (*BulkResult, error) {
+func BulkInsertPurchases(ctx context.Context, pool *Pool, filename string, table [][]string, defaultSupplier string, dryRun bool) (*BulkResult, error) {
 	rows, res := parsePurchaseTable(table, defaultSupplier)
 	res.DryRun = dryRun
 
@@ -277,4 +276,3 @@ func BulkInsertPurchases(ctx context.Context, pool *pgxpool.Pool, filename strin
 	res.Inserted = len(rows)
 	return res, nil
 }
-

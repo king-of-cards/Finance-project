@@ -2,14 +2,12 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 var (
@@ -42,7 +40,7 @@ type PaymentInvoice struct {
 	GrossProfit     *float64   `json:"gross_profit"`
 	GrossMarginPct  *float64   `json:"gross_margin_pct"` // profit / cost * 100
 	UnlinkedLines   int        `json:"unlinked_lines"`
-	Status          string     `json:"status"` // Pending Approval | Partially Approved | Approved | Paid | Changed After Approval
+	Status          string     `json:"status"`         // Pending Approval | Partially Approved | Approved | Paid | Changed After Approval
 	PaymentStatus   string     `json:"payment_status"` // Unpaid | Part Paid | Paid
 	ApprovalBatches int        `json:"approval_batches"`
 	ApprovedTotal   float64    `json:"approved_total"`
@@ -83,13 +81,13 @@ type Delivery struct {
 }
 
 type OrderItemQty struct {
-	Item             string     `json:"item"`
-	SoldQty          int        `json:"sold_qty"`
-	BoughtQty        int        `json:"bought_qty"`
-	BoughtOnInvoice  int        `json:"bought_on_invoice"`
-	PendingQty       int        `json:"pending_qty"`
-	State            string     `json:"state"` // Complete | Partly received | Not received | Excess
-	Deliveries       []Delivery `json:"deliveries"`
+	Item            string     `json:"item"`
+	SoldQty         int        `json:"sold_qty"`
+	BoughtQty       int        `json:"bought_qty"`
+	BoughtOnInvoice int        `json:"bought_on_invoice"`
+	PendingQty      int        `json:"pending_qty"`
+	State           string     `json:"state"` // Complete | Partly received | Not received | Excess
+	Deliveries      []Delivery `json:"deliveries"`
 }
 
 type OrderContext struct {
@@ -131,16 +129,19 @@ type PaginatedPaymentInvoices struct {
 // ---------- invoice list / status ----------
 
 // Status is derived from money, never from quantity:
-//   no batch                       -> Pending Approval
-//   payable > approved             -> Partially Approved (new amount waiting for approval)
-//   approved > payable             -> Changed After Approval (blocked)
-//   everything approved is paid    -> Paid, otherwise Approved
+//
+//	no batch                       -> Pending Approval
+//	payable > approved             -> Partially Approved (new amount waiting for approval)
+//	approved > payable             -> Changed After Approval (blocked)
+//	everything approved is paid    -> Paid, otherwise Approved
+//
 // Selling total is scaled to the qty bought on this invoice, so a sale delivered in
 // parts is split across its invoices instead of being counted fully on each one.
 const paymentCTE = `
 WITH sale AS (
 	SELECT x.header_id,
-	       SUM(s.total_amt * LEAST(1, x.qty_here::numeric / NULLIF(s.qty, 0))) AS selling_total
+	       -- Postgres LEAST() skips NULLs; MySQL returns NULL, hence the COALESCE(..., 1)
+	       SUM(s.total_amt * LEAST(1, COALESCE(x.qty_here / NULLIF(s.qty, 0), 1))) AS selling_total
 	FROM (SELECT header_id, sales_id, SUM(qty) AS qty_here
 	      FROM purchase_lines_v
 	      WHERE header_id IS NOT NULL AND sales_id IS NOT NULL
@@ -205,22 +206,23 @@ func buildPaymentWhere(f PaymentFilters) (string, []interface{}) {
 	var args []interface{}
 	add := func(cond string, v interface{}) {
 		args = append(args, v)
-		conds = append(conds, fmt.Sprintf(cond, len(args)))
+		conds = append(conds, cond)
 	}
 	if f.Status != "" {
-		add("status = $%d", f.Status)
+		add("status = ?", f.Status)
 	}
 	if f.Supplier != "" {
-		add("supplier_name = $%d", f.Supplier)
+		add("supplier_name = ?", f.Supplier)
 	}
 	if f.From != "" {
-		add("invoice_date >= $%d::text::date", f.From)
+		add("invoice_date >= CAST(? AS DATE)", f.From)
 	}
 	if f.To != "" {
-		add("invoice_date <= $%d::text::date", f.To)
+		add("invoice_date <= CAST(? AS DATE)", f.To)
 	}
 	if f.Search != "" {
-		add("(invoice_ref ILIKE $%[1]d OR supplier_name ILIKE $%[1]d)", "%"+f.Search+"%")
+		conds = append(conds, likeAny([]string{"invoice_ref", "supplier_name"}))
+		args = append(args, "%"+f.Search+"%", "%"+f.Search+"%")
 	}
 	if len(conds) == 0 {
 		return "", args
@@ -228,7 +230,7 @@ func buildPaymentWhere(f PaymentFilters) (string, []interface{}) {
 	return " WHERE " + strings.Join(conds, " AND "), args
 }
 
-func GetPaymentInvoices(ctx context.Context, pool *pgxpool.Pool, f PaymentFilters, page, limit int) (*PaginatedPaymentInvoices, error) {
+func GetPaymentInvoices(ctx context.Context, pool *Pool, f PaymentFilters, page, limit int) (*PaginatedPaymentInvoices, error) {
 	where, args := buildPaymentWhere(f)
 
 	var total int
@@ -237,7 +239,7 @@ func GetPaymentInvoices(ctx context.Context, pool *pgxpool.Pool, f PaymentFilter
 	}
 
 	q := paymentCTE + " SELECT " + paymentCols + " FROM inv" + where +
-		fmt.Sprintf(" ORDER BY invoice_date DESC NULLS LAST, id DESC LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2)
+		" ORDER BY invoice_date IS NULL, invoice_date DESC, id DESC LIMIT ? OFFSET ?"
 	args = append(args, limit, (page-1)*limit)
 
 	rows, err := pool.Query(ctx, q, args...)
@@ -267,22 +269,23 @@ func GetPaymentInvoices(ctx context.Context, pool *pgxpool.Pool, f PaymentFilter
 
 // ---------- order context (quantities are recorded, never enforced) ----------
 
+// querier is satisfied by both *Pool and *Tx.
 type querier interface {
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	Query(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-// my    = orders touched by invoice $1
+// my    = orders touched by invoice ? (first argument)
 // srows = every sales row of those orders (not only the rows on this invoice)
 const orderRowsCTE = `
 WITH my AS (
 	SELECT DISTINCT s.supplier_name, s.order_no
 	FROM purchase_lines_v l
 	JOIN sales_data s ON s.id = l.sales_id
-	WHERE l.header_id = $1 AND btrim(COALESCE(s.order_no, '')) <> ''
+	WHERE l.header_id = ? AND TRIM(COALESCE(s.order_no, '')) <> ''
 ),
 srows AS (
 	SELECT s.id, s.supplier_name, s.order_no, s.dealer_name, s.order_date,
-	       upper(btrim(COALESCE(s.item_code, ''))) AS item, s.qty, s.total_amt
+	       UPPER(TRIM(COALESCE(s.item_code, ''))) AS item, s.qty, s.total_amt
 	FROM sales_data s
 	JOIN my ON my.supplier_name = s.supplier_name AND my.order_no = s.order_no
 )`
@@ -315,8 +318,8 @@ func loadOrderContext(ctx context.Context, q querier, id int) ([]OrderContext, e
 	bought AS (
 		SELECT sr.supplier_name, sr.order_no, sr.item,
 		       COALESCE(SUM(p.qty), 0) AS bought_qty,
-		       COALESCE(SUM(p.qty) FILTER (
-		           WHERE p.id IN (SELECT id FROM purchase_lines_v WHERE header_id = $1)), 0) AS bought_here
+		       COALESCE(SUM(CASE WHEN p.id IN (SELECT id FROM purchase_lines_v WHERE header_id = ?)
+		                         THEN p.qty END), 0) AS bought_here
 		FROM srows sr
 		JOIN purchase_data p ON p.sales_id = sr.id
 		GROUP BY sr.supplier_name, sr.order_no, sr.item
@@ -325,7 +328,7 @@ func loadOrderContext(ctx context.Context, q querier, id int) ([]OrderContext, e
 	       COALESCE(b.bought_qty, 0), COALESCE(b.bought_here, 0)
 	FROM sold so
 	LEFT JOIN bought b ON b.supplier_name = so.supplier_name AND b.order_no = so.order_no AND b.item = so.item
-	ORDER BY so.odate NULLS LAST, so.order_no, so.item`, id)
+	ORDER BY so.odate IS NULL, so.odate, so.order_no, so.item`, id, id) // ? in orderRowsCTE + ? in bought_here
 	if err != nil {
 		return nil, fmt.Errorf("querying order items: %w", err)
 	}
@@ -378,7 +381,7 @@ func loadOrderContext(ctx context.Context, q querier, id int) ([]OrderContext, e
 	FROM srows sr
 	JOIN purchase_data p ON p.sales_id = sr.id
 	JOIN purchase_lines_v l ON l.id = p.id
-	ORDER BY sr.order_no, sr.item, l.invoice_date NULLS LAST, p.id`, id)
+	ORDER BY sr.order_no, sr.item, l.invoice_date IS NULL, l.invoice_date, p.id`, id)
 	if err != nil {
 		return nil, fmt.Errorf("querying deliveries: %w", err)
 	}
@@ -423,11 +426,11 @@ func loadOrderContext(ctx context.Context, q querier, id int) ([]OrderContext, e
 	// 3) status of each invoice that appears in the history
 	status := map[int]string{}
 	if len(invoiceIDs) > 0 {
-		ids := make([]int32, 0, len(invoiceIDs))
+		ids := make([]any, 0, len(invoiceIDs))
 		for i := range invoiceIDs {
 			ids = append(ids, i)
 		}
-		rows, err = q.Query(ctx, paymentCTE+" SELECT id, status FROM inv WHERE id = ANY($1)", ids)
+		rows, err = q.Query(ctx, paymentCTE+" SELECT id, status FROM inv WHERE id IN ("+placeholders(len(ids))+")", ids...)
 		if err != nil {
 			return nil, fmt.Errorf("querying invoice statuses: %w", err)
 		}
@@ -468,12 +471,13 @@ func loadOrderContext(ctx context.Context, q querier, id int) ([]OrderContext, e
 	}
 
 	// 4) order-level margin, same rules as the dashboard (profit / cost * 100)
-	orderNos := make([]string, 0, len(list))
+	orderNos := make([]any, 0, len(list))
 	for _, o := range list {
 		orderNos = append(orderNos, o.OrderNo)
 	}
 	rows, err = q.Query(ctx, orderMarginCTE+`
-		SELECT supplier_name, order_no, sales, cost, status FROM om WHERE order_no = ANY($1)`, orderNos)
+		SELECT supplier_name, order_no, sales, cost, status FROM om
+		WHERE order_no IN (`+placeholders(len(orderNos))+`)`, orderNos...)
 	if err != nil {
 		return nil, fmt.Errorf("querying order margins: %w", err)
 	}
@@ -508,11 +512,11 @@ func loadOrderContext(ctx context.Context, q querier, id int) ([]OrderContext, e
 
 // ---------- detail ----------
 
-func GetPaymentInvoiceDetail(ctx context.Context, pool *pgxpool.Pool, id int) (*PaymentInvoiceDetail, error) {
+func GetPaymentInvoiceDetail(ctx context.Context, pool *Pool, id int) (*PaymentInvoiceDetail, error) {
 	var d PaymentInvoiceDetail
 	err := scanPaymentInvoice(
-		pool.QueryRow(ctx, paymentCTE+" SELECT "+paymentCols+" FROM inv WHERE id = $1", id), &d.PaymentInvoice)
-	if errors.Is(err, pgx.ErrNoRows) {
+		pool.QueryRow(ctx, paymentCTE+" SELECT "+paymentCols+" FROM inv WHERE id = ?", id), &d.PaymentInvoice)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrPaymentInvoiceNotFound
 	}
 	if err != nil {
@@ -525,8 +529,8 @@ func GetPaymentInvoiceDetail(ctx context.Context, pool *pgxpool.Pool, id int) (*
 		       EXISTS (SELECT 1 FROM payment_approval_lines pal WHERE pal.purchase_id = l.id)
 		FROM purchase_lines_v l
 		LEFT JOIN sales_data s ON s.id = l.sales_id
-		WHERE l.header_id = $1
-		ORDER BY s.order_no NULLS LAST, l.source_row, l.id`, id)
+		WHERE l.header_id = ?
+		ORDER BY s.order_no IS NULL, s.order_no, l.source_row, l.id`, id)
 	if err != nil {
 		return nil, fmt.Errorf("querying invoice lines: %w", err)
 	}
@@ -564,7 +568,7 @@ type qtySnap struct {
 
 // ApprovePayment approves the lines that are new since the last batch, for the amount
 // not yet approved. Quantities are snapshotted but never block.
-func ApprovePayment(ctx context.Context, pool *pgxpool.Pool, id int, verifiedIDs []int,
+func ApprovePayment(ctx context.Context, pool *Pool, id int, verifiedIDs []int,
 	actor string, comment, dueDate *string) (*PaymentInvoiceDetail, error) {
 
 	tx, err := pool.Begin(ctx)
@@ -575,8 +579,8 @@ func ApprovePayment(ctx context.Context, pool *pgxpool.Pool, id int, verifiedIDs
 
 	// Serialise approvers on the same invoice, and stop edits to its rows meanwhile.
 	var one int
-	err = tx.QueryRow(ctx, `SELECT 1 FROM purchase_data WHERE id = $1 FOR UPDATE`, id).Scan(&one)
-	if errors.Is(err, pgx.ErrNoRows) {
+	err = tx.QueryRow(ctx, `SELECT 1 FROM purchase_data WHERE id = ? FOR UPDATE`, id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrPaymentInvoiceNotFound
 	}
 	if err != nil {
@@ -584,7 +588,7 @@ func ApprovePayment(ctx context.Context, pool *pgxpool.Pool, id int, verifiedIDs
 	}
 	lockRows, err := tx.Query(ctx, `
 		SELECT id FROM purchase_data
-		WHERE id = ANY (SELECT id FROM purchase_lines_v WHERE header_id = $1)
+		WHERE id IN (SELECT id FROM purchase_lines_v WHERE header_id = ?)
 		ORDER BY id FOR UPDATE`, id)
 	if err != nil {
 		return nil, fmt.Errorf("locking invoice rows: %w", err)
@@ -596,8 +600,8 @@ func ApprovePayment(ctx context.Context, pool *pgxpool.Pool, id int, verifiedIDs
 
 	var inv PaymentInvoice
 	err = scanPaymentInvoice(
-		tx.QueryRow(ctx, paymentCTE+" SELECT "+paymentCols+" FROM inv WHERE id = $1", id), &inv)
-	if errors.Is(err, pgx.ErrNoRows) {
+		tx.QueryRow(ctx, paymentCTE+" SELECT "+paymentCols+" FROM inv WHERE id = ?", id), &inv)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrPaymentInvoiceNotFound
 	}
 	if err != nil {
@@ -613,7 +617,7 @@ func ApprovePayment(ctx context.Context, pool *pgxpool.Pool, id int, verifiedIDs
 	// Lines not yet covered by any approval batch.
 	pRows, err := tx.Query(ctx, `
 		SELECT l.id FROM purchase_lines_v l
-		WHERE l.header_id = $1
+		WHERE l.header_id = ?
 		  AND NOT EXISTS (SELECT 1 FROM payment_approval_lines pal WHERE pal.purchase_id = l.id)
 		ORDER BY l.id`, id)
 	if err != nil {
@@ -662,33 +666,35 @@ func ApprovePayment(ctx context.Context, pool *pgxpool.Pool, id int, verifiedIDs
 		return nil, fmt.Errorf("encoding qty snapshot: %w", err)
 	}
 
-	var approvalID int
-	err = tx.QueryRow(ctx, `
+	res, err := tx.Exec(ctx, `
 		INSERT INTO payment_approvals
 			(invoice_id, supplier_name, invoice_key, approved_amount, approved_by, approval_comment,
 			 due_date, qty_snapshot, invoiced_excl, lines_excl)
-		VALUES ($1, $2, $3, $4, $5, $6, $7::text::date, $8::text::jsonb, $9, $10)
-		RETURNING id`,
+		VALUES (?, ?, ?, ?, ?, ?, CAST(? AS DATE), ?, ?, ?)`,
 		id, inv.SupplierName, inv.InvoiceNo, round2(*inv.Outstanding), actor, comment, dueDate,
-		string(snapJSON), inv.TotalExclGST, round2(inv.BaseCost+inv.OtherCharges)).Scan(&approvalID)
+		string(snapJSON), inv.TotalExclGST, round2(inv.BaseCost+inv.OtherCharges))
 	if err != nil {
 		return nil, fmt.Errorf("inserting approval: %w", err)
 	}
+	approvalID := res.LastInsertID() // replaces RETURNING id
 
 	if len(pending) > 0 {
-		ids := make([]int32, 0, len(pending))
+		// unnest($2::int[]) -> one (?, ?) row per line
+		vals := make([]string, 0, len(pending))
+		lineArgs := make([]any, 0, 2*len(pending))
 		for _, lid := range pending {
-			ids = append(ids, int32(lid))
+			vals = append(vals, "(?, ?)")
+			lineArgs = append(lineArgs, approvalID, lid)
 		}
 		if _, err = tx.Exec(ctx, `
 			INSERT INTO payment_approval_lines (approval_id, purchase_id)
-			SELECT $1, unnest($2::int[])`, approvalID, ids); err != nil {
+			VALUES `+strings.Join(vals, ", "), lineArgs...); err != nil {
 			return nil, fmt.Errorf("inserting approval lines: %w", err)
 		}
 	}
 	if _, err = tx.Exec(ctx, `
 		INSERT INTO payment_approval_events (approval_id, action, actor, comment)
-		VALUES ($1, 'approved', $2, $3)`, approvalID, actor, comment); err != nil {
+		VALUES (?, 'approved', ?, ?)`, approvalID, actor, comment); err != nil {
 		return nil, fmt.Errorf("inserting approval event: %w", err)
 	}
 
@@ -701,14 +707,14 @@ func ApprovePayment(ctx context.Context, pool *pgxpool.Pool, id int, verifiedIDs
 // ---------- mark paid ----------
 
 // MarkPaymentPaid pays every approved batch that is still unpaid.
-func MarkPaymentPaid(ctx context.Context, pool *pgxpool.Pool, id int, actor string, comment *string) (*PaymentInvoiceDetail, error) {
+func MarkPaymentPaid(ctx context.Context, pool *Pool, id int, actor string, comment *string) (*PaymentInvoiceDetail, error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("beginning transaction: %w", err)
 	}
 	defer tx.Rollback(ctx)
 
-	lock, err := tx.Query(ctx, `SELECT id FROM payment_approvals WHERE invoice_id = $1 ORDER BY id FOR UPDATE`, id)
+	lock, err := tx.Query(ctx, `SELECT id FROM payment_approvals WHERE invoice_id = ? ORDER BY id FOR UPDATE`, id)
 	if err != nil {
 		return nil, fmt.Errorf("locking approvals: %w", err)
 	}
@@ -719,8 +725,8 @@ func MarkPaymentPaid(ctx context.Context, pool *pgxpool.Pool, id int, actor stri
 
 	var inv PaymentInvoice
 	err = scanPaymentInvoice(
-		tx.QueryRow(ctx, paymentCTE+" SELECT "+paymentCols+" FROM inv WHERE id = $1", id), &inv)
-	if errors.Is(err, pgx.ErrNoRows) {
+		tx.QueryRow(ctx, paymentCTE+" SELECT "+paymentCols+" FROM inv WHERE id = ?", id), &inv)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrPaymentInvoiceNotFound
 	}
 	if err != nil {
@@ -736,20 +742,44 @@ func MarkPaymentPaid(ctx context.Context, pool *pgxpool.Pool, id int, actor stri
 		return nil, ErrNotApproved
 	}
 
-	tag, err := tx.Exec(ctx, `
-		WITH upd AS (
-			UPDATE payment_approvals
-			SET paid_amount = approved_amount, paid_by = $2::text, paid_at = now(), payment_comment = $3::text
-			WHERE invoice_id = $1 AND paid_at IS NULL
-			RETURNING id
-		)
-		INSERT INTO payment_approval_events (approval_id, action, actor, comment)
-		SELECT id, 'marked_paid', $2::text, $3::text FROM upd`, id, actor, comment)
+	// MySQL has no UPDATE ... RETURNING inside a CTE, so: find the unpaid batches
+	// (already locked above), update them, then write one event per batch.
+	unpaidRows, err := tx.Query(ctx,
+		`SELECT id FROM payment_approvals WHERE invoice_id = ? AND paid_at IS NULL ORDER BY id`, id)
 	if err != nil {
+		return nil, fmt.Errorf("finding unpaid approvals: %w", err)
+	}
+	unpaid := []any{}
+	for unpaidRows.Next() {
+		var aid int64
+		if err := unpaidRows.Scan(&aid); err != nil {
+			unpaidRows.Close()
+			return nil, fmt.Errorf("scanning unpaid approval: %w", err)
+		}
+		unpaid = append(unpaid, aid)
+	}
+	unpaidRows.Close()
+	if err := unpaidRows.Err(); err != nil {
+		return nil, fmt.Errorf("finding unpaid approvals: %w", err)
+	}
+	if len(unpaid) == 0 {
+		return nil, ErrNothingToPay
+	}
+
+	in := placeholders(len(unpaid))
+	updArgs := append([]any{actor, comment}, unpaid...)
+	if _, err := tx.Exec(ctx, `
+		UPDATE payment_approvals
+		SET paid_amount = approved_amount, paid_by = ?, paid_at = NOW(), payment_comment = ?
+		WHERE id IN (`+in+`)`, updArgs...); err != nil {
 		return nil, fmt.Errorf("marking paid: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return nil, ErrNothingToPay
+	evArgs := append([]any{actor, comment}, unpaid...)
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO payment_approval_events (approval_id, action, actor, comment)
+		SELECT id, 'marked_paid', ?, ? FROM payment_approvals
+		WHERE id IN (`+in+`)`, evArgs...); err != nil {
+		return nil, fmt.Errorf("recording payment events: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
