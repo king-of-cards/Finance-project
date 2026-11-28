@@ -79,16 +79,8 @@ export default function PurchaseOrderDetailModal({
                 <p className="mt-1.5 font-medium">{formatDate(detail.ordered_date)}</p>
               </div>
               <div>
-                <p className="text-gray-400 text-xs">RECEIVED</p>
-                <p className="mt-1.5 font-medium">{formatDate(detail.received_date)}</p>
-              </div>
-              <div>
                 <p className="text-gray-400 text-xs">INVOICE</p>
                 <p className="mt-1.5 font-medium">{detail.invoice_no ?? "—"}</p>
-              </div>
-              <div>
-                <p className="text-gray-400 text-xs">DUE DATE</p>
-                <p className="mt-1.5 font-medium">{formatDate(detail.due_date)}</p>
               </div>
             </div>
 

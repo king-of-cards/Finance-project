@@ -15,7 +15,7 @@ import type {
   SalesRecord,
   SalesUpdate,
 } from "../api/salesPurchaseApi";
-import { purchaseCost as costOf, orderSummary, r2n, STATUS_NOTE } from "../utils/margin";
+import { purchaseCost as costOf, orderSummary, r2n } from "../utils/margin";
 
 /* ---------------- formatting ---------------- */
 
@@ -50,7 +50,6 @@ const dateText = (v: string | null) =>
 
 // Cost of one purchase = its "Total amount". If that is blank, fall back to
 // the incl. GST total, then to total cost.
-const purchaseCost = (p: PurchaseRecord) => p.total_amount ?? p.total_incl_gst ?? p.total_cost;
 
 // Sum of cost over linked purchases. null if there are none or any cost is missing.
 // function sumCost(list: PurchaseRecord[]): number | null {
